@@ -360,16 +360,17 @@ inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
     const TypeInfo from = type_info(t.type);
     if (n % (size_t) from.block) throw std::runtime_error(t.name + ": not a whole number of blocks");
     if (target == T_Q8_0 && t.ne[0] % 32) throw std::runtime_error(t.name + ": rows are not a whole number of Q8_0 blocks");
-    std::vector<float> f(n);
-    dequantize(t.type, t.data, n, f.data());
-    if (target == T_F32) {
-        out.resize(n * 4);
-        std::memcpy(out.data(), f.data(), n * 4);
-    } else if (target == T_Q8_0) {
-        out.resize(n / 32 * 34);
-        quantize_q8_0(f.data(), n, out.data());
-    } else {
-        throw std::runtime_error("tensor_convert: target type " + std::to_string(target));
+    const size_t row = (size_t)t.ne[0];
+    if (row % (size_t)from.block) throw std::runtime_error(t.name + ": rows are not a whole number of source blocks");
+    if (target != T_F32 && target != T_Q8_0) throw std::runtime_error("tensor_convert: target type " + std::to_string(target));
+    const size_t src_row = row / (size_t)from.block * (size_t)from.bytes;
+    const size_t dst_row = target == T_F32 ? row * sizeof(float) : row / 32 * 34;
+    out.resize(n / row * dst_row);
+    std::vector<float> f(row);
+    for (size_t r = 0; r < n / row; ++r) {
+        dequantize(t.type, t.data + r * src_row, row, f.data());
+        if (target == T_F32) std::memcpy(out.data() + r * dst_row, f.data(), dst_row);
+        else quantize_q8_0(f.data(), row, out.data() + r * dst_row);
     }
     t.type = target;
     t.data = out.data();

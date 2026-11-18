@@ -25,6 +25,7 @@ enum GgmlType : uint32_t {
     T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_Q8_K = 15, T_IQ2_XXS = 16, T_IQ3_XXS = 18, T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ2_S = 22,
     T_IQ4_XS = 23, T_IQ1_M = 29, T_BF16 = 30, T_Q2_0 = 42,   // 42: Strata's 64-value 2-bit blocks (not in llama.cpp)
     T_I8 = 24, T_I32 = 26, T_NVFP4 = 40,   // edge0_patch.py: Edge0's expert blobs and labels (FNX_LATENT), its NVFP4 experts
+    T_GYRO_GU = 145, T_GYRO_DOWN = 146,
 };
 
 struct TypeInfo {
@@ -48,7 +49,7 @@ struct Tensor {
 
 class Gguf {
 public:
-    explicit Gguf(const std::string& first_shard);   // finds the other "-0000N-of-0000M" shards beside it
+    explicit Gguf(const std::string& first_shard, bool metadata_only = false);
     ~Gguf();
     const Tensor& t(const std::string& name) const;          // throws when missing
     const Tensor* find(const std::string& name) const;
@@ -62,6 +63,7 @@ public:
     // a number key, integer or float, as GGUF writers differ on which
     double num(const std::string& key) const { return ints_.count(key) ? (double) i(key) : f(key); }
     std::vector<int64_t> ia(const std::string& key) const;
+    const std::vector<std::string>& sa(const std::string& key) const;
 #if FNX_27B
     const std::vector<std::string>& tokens() const;   // tokenizer.ggml.tokens (throws when missing)
 #endif
@@ -81,9 +83,7 @@ private:
     std::map<std::string, double> floats_;
     std::map<std::string, std::vector<int64_t>> int_arrays_;
     std::map<std::string, std::string> strs_;
-#if FNX_27B
     std::map<std::string, std::vector<std::string>> str_arrays_;
-#endif
     std::set<std::string> keys_;
     std::deque<std::vector<uint8_t>> owned_;   // tensors converted at load (tensor_convert.hpp): their bytes live here, not in a file
     int converted_ = 0;

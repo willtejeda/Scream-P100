@@ -15,6 +15,7 @@
 #include <stdexcept>
 
 #include "tensor_convert.hpp"
+#include "gyro.hpp"
 
 namespace fnx {
 
@@ -45,6 +46,8 @@ TypeInfo type_info(uint32_t t) {
         case T_I8: return {1, 1};
         case T_I32: return {1, 4};
         case T_NVFP4: return {64, 36};   // edge0_patch.py: 4 UE4M3 scales (one a 16 values), 32 bytes of e2m1 codes
+        case T_GYRO_GU: return {128, 26};
+        case T_GYRO_DOWN: return {128, 30};
     }
     throw std::runtime_error("gguf: unknown ggml type " + std::to_string(t));
 }
@@ -100,7 +103,7 @@ int64_t read_int(Cur& c, uint32_t t) {
 }
 }  // namespace
 
-Gguf::Gguf(const std::string& first) {
+Gguf::Gguf(const std::string& first, bool metadata_only) {
     std::smatch m;
     static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
     if (std::regex_match(first, m, split)) {
@@ -113,23 +116,36 @@ Gguf::Gguf(const std::string& first) {
     } else {
         load_shard(first, true);
     }
-    if (const char* d = std::getenv("FNX_LATENT")) add_latent(d);   // edge0_patch.py
-    convert_small_tensors();
+    if (is_gyro(*this)) {
+        try { (void) gyro_fold(*this); }
+        catch (const std::exception& e) {
+            const std::string msg = e.what();
+            throw std::runtime_error(msg.find("unsupported Gyro: ") == 0 ? msg : "unsupported Gyro: " + msg);
+        }
+    }
+    if (!metadata_only) {
+        if (const char* d = std::getenv("FNX_LATENT")) {
+            if (is_gyro(*this)) throw std::runtime_error("unsupported Gyro: FNX_LATENT");
+            add_latent(d);
+        }
+        convert_small_tensors();
+    }
 }
 
-// A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,
-// embeddings and projections in K-quants, IQ4_XS and BF16, which the engine does not read. Those are dequantized and written
-// again as Q8_0 (F32 for the small ones), once, here; the routed experts are left as they are. A file without such experts
-// (UD-Q4_K_XL, Q8_0) is not touched at all: the check below is the only difference for it.
+// Some formats keep their dense matrices, routers, embeddings and projections in K-quants, IQ4_XS and BF16,
+// which not every engine reader handles. Convert the tensors those readers need as Q8_0/F32 once at load time.
+// Gyro's native Q6_K embedding and all native packed routed experts stay packed.
 void Gguf::convert_small_tensors() {
     bool mixed = false;
+    const bool gyro = is_gyro(*this);
     for (const auto& kv : tensors_)
         mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0 ||
                  kv.second.type == T_IQ2_XXS || kv.second.type == T_IQ1_M;
-    mixed |= latent_;   // edge0_patch.py: Edge0's skeleton keeps ISTA's BF16 tensors (the same bytes): converted as there
+    mixed |= latent_ || gyro;
     if (!mixed) return;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
+        if (gyro && t.name == "token_embd.weight") continue;
         // the routed down experts of some layers: the same values as Q4_0 blocks (a shared expert in Q2_0, as five of the IQ2_XS
         // set's are, goes to Q8_0 below like every shared expert)
         if (t.type == T_Q2_0 && t.name.find("_exps.") != std::string::npos) {
@@ -243,14 +259,11 @@ void Gguf::load_shard(const std::string& path, bool meta) {
             const uint32_t et = c.get<uint32_t>();
             const uint64_t n = c.get<uint64_t>();
             if (et == 8) {
-#if FNX_27B   // the tokenizer's tokens: the 27B finds its image-pad token there (Flash-Next's GGUF names it)
-                if (meta && key == "tokenizer.ggml.tokens") {
+                if (meta && (key == "prism.hadamard.weight_names" || (FNX_27B && key == "tokenizer.ggml.tokens"))) {
                     std::vector<std::string> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = c.str();
                     str_arrays_[key] = std::move(v);
-                } else
-#endif
-                for (uint64_t k = 0; k < n; ++k) c.str();
+                } else for (uint64_t k = 0; k < n; ++k) c.str();
             } else {
                 const int sz = scalar_size(et);
                 if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
@@ -341,6 +354,11 @@ double Gguf::f(const std::string& key) const {
 const std::string& Gguf::s(const std::string& key) const {
     auto it = strs_.find(key);
     if (it == strs_.end()) throw std::runtime_error("gguf: no string key " + key);
+    return it->second;
+}
+const std::vector<std::string>& Gguf::sa(const std::string& key) const {
+    auto it = str_arrays_.find(key);
+    if (it == str_arrays_.end()) throw std::runtime_error("gguf: no string array " + key);
     return it->second;
 }
 #if FNX_27B
