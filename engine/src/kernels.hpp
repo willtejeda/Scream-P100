@@ -345,6 +345,10 @@ void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njo
 bool p100_rows_on();
 void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st);
 void p100_moe_rows(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, void* st);
+// Gyro-S's width-specific input signs and normalized Hadamard on blocks of 128.
+void p100_tq_hadamard(const float* x, uint16_t* y, int rows, int width, const float* signs, void* st, bool round_input = false);
+void p100_tq_swiglu(const float* gu, uint16_t* h, int rows, int stride, const int* topi, const FFSlice* ff, const float* signs,
+                   void* st, bool round_input = false);
 // T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as q8_1 rows of ffs (the shared expert)
 void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
 // the weighted sum of the expert rows, read by the ring in place of x when part is not null

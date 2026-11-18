@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "gguf.hpp"
+#include "gyro.hpp"
 
 namespace fnx {
 
@@ -91,6 +92,7 @@ struct DW {
     // routed experts with some kept in RAM: a device table of where each expert's matrix is now, a VRAM slot of the
     // card's ExpertCache or its copy in mapped page-locked host memory; null: expert e at p + e * stride
     const char* const* ep = nullptr;
+    const FFSlice* ff = nullptr; // compact routed TQK shards: [expert] input/output FF bounds
 };
 
 // The routed experts when VRAM holds only some (FNX_EXPERT_RAM_GIB): every expert has a copy in mapped page-locked
@@ -141,6 +143,8 @@ struct LayerW {
     Q8S hc_up[2];                      // [D][LR]
     uint16_t* hc_inj[2] = {};          // bf16 [HC][D]
     uint16_t* router = nullptr;        // bf16 [NEXP + 1][N]: the router's rows, then the shared expert's gate
+    const float* gu_signs = nullptr;   // Gyro-S: width N, applied before the gate/up product
+    const float* d_signs = nullptr;    // Gyro-S: width FF, indexed by global FF column
     // recurrent slice: this card's key heads and their value heads
     DW qkv, z, ssm_out;                // qkv rows: q (nk*HS), k (nk*HS), v (nv*HS); ssm_out: [N][nv*HS]
     DW qkvz;                           // qkv rows then z rows, one matrix

@@ -2,6 +2,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "p100_over.hpp"
+#include "tensor_convert.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_profiler_api.h>
@@ -507,6 +508,10 @@ void Engine::embed_token(int tok, int cell, float* out) const {
     if (tok < 0 || tok >= m_.vocab) throw std::runtime_error("embed: token " + std::to_string(tok) + " outside the vocabulary");
     const Tensor& te = *m_.tok_embd;
     const uint8_t* row = te.data + (size_t) tok * te.row_bytes();
+    if (te.type == T_Q6_K) {
+        conv::dequantize(te.type, row, N, out);
+        return;
+    }
     for (int b = 0; b < N / 32; ++b) {
         uint16_t dh;
         std::memcpy(&dh, row + b * 34, 2);

@@ -21,6 +21,7 @@
 
 
 #include "p100_iq_gemm.cuh"
+#include "p100_tq.cuh"
 
 namespace fnx {
 namespace {
@@ -578,6 +579,10 @@ void jobv_launch(const JobArgs& a, int njobs_cap, int mode, cudaStream_t s) {
 // mode 0: k_gemm4_job; 1, 2, 3, 4: FNX_PF_JOBV's kernel (the same bits)
 void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, int mode, void* st) {
     cudaStream_t s = (cudaStream_t) st;
+    if (A.type == T_GYRO_GU || A.type == T_GYRO_DOWN) {
+        tq_prompt_launch(A, jobs, njobs, njobs_cap, PF_JOB, x, out, s);
+        return;
+    }
     if (A.n_in % 64) throw std::runtime_error("p100 moe: columns not in units of 64");
     JobArgs a{};
     a.t = tabs(s);

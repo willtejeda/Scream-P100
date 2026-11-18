@@ -420,6 +420,7 @@ struct Engine::Pf {
     __half* lo16;
     void* xq;                         // mixed as q8_1 (with a twin), for the experts through the decode kernels
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
+    uint16_t* tq_xh;                  // Gyro-S's rotated rows, separate from the shared expert input
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
     float *logits, *topw, *gu, *part, *shg;
     __half* shh;
@@ -980,16 +981,19 @@ void Engine::prefill_alloc() {
         ckb(cublasSetMathMode(p->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
         p->f16acc = env_flag("FNX_PF_F16ACC");
         const int ffs = w.ff1 - w.ff0, rs_qkvz = w.conv_ch() + w.nv() * HS;
+        const bool gyro = w.L[0].gu_e.ff != nullptr;
+        const int routed_ff = gyro ? w.L[0].down_e.n_in : ffs;
         // the borrowed block (the recurrent snapshots): the phase region, then whole-chunk scratch; the rest on its own
         Arena big{(char*) b.snap_block, b.snap_block_bytes};
         // one region for the buffers of each phase of a layer: they never live at once (the FFN half's are read last
         // by the chunk sum's addend, on the stream before the next half starts)
         auto ffn_set = [&](Arena& a) {
-            p->gu = a.take<float>((size_t) pf_c_ * TOPK * 2 * ffs);
+            p->gu = a.take<float>((size_t) pf_c_ * TOPK * 2 * routed_ff);
             p->part = a.take<float>((size_t) (pf_c_ * TOPK + pf_c_) * N);
             p->shg = a.take<float>((size_t) pf_c_ * 2 * ffs);
             p->shh = a.take<__half>((size_t) pf_c_ * ffs);
-            p->h16 = a.take<uint16_t>((size_t) pf_c_ * TOPK * ffs);
+            p->h16 = a.take<uint16_t>((size_t) pf_c_ * TOPK * routed_ff);
+            p->tq_xh = gyro ? a.take<uint16_t>((size_t) pf_c_ * N) : nullptr;
             if (std::getenv("FNX_LATENT")) {   // edge0_patch.py
                 p->lat16 = a.take<__half>((size_t) pf_c_ * LAT_W);
                 p->latu = a.take<float>((size_t) pf_c_ * N);
@@ -1060,7 +1064,7 @@ void Engine::prefill_alloc() {
         p->bo_f = palloc<float>((size_t) pf_c_ * N);
         p->inj_a = palloc<float>((size_t) pf_c_ * HC);
         p->inj_f = palloc<float>((size_t) pf_c_ * HC);
-        p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
+        p->moe_q8 = !gyro && env_flag("FNX_PF_MOE_Q8");
         if (p->moe_q8) {
             p->xq = palloc<uint8_t>((size_t) pf_c_ * q8_1_bytes(N));
             q8_twin(p->xq, (size_t) pf_c_ * q8_1_bytes(N), palloc<int8_t>((size_t) pf_c_ * N), palloc<float>((size_t) pf_c_ * N / 32));
@@ -1837,6 +1841,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                             if (lchk) lat_check(p.latu, (size_t) C * N, false, 64, (int) l, C, s);
                             lat_dump(p, (int) l, C, s);   // edge0_patch4.py (FNX_LAT_DUMP)
                         }
+                    } else if (gu_e.ff) {
+                        p100_tq_hadamard(p.mixed, p.tq_xh, C, N, L.gu_signs, s, true);
+                        moe_gate_up_mma(gu_e, 0, p.jobs_gu, p.njobs, pf_jobs_, p.tq_xh, p.gu, s);
+                        p100_tq_swiglu(p.gu, p.h16, P, down_e.n_in, p.topi, down_e.ff, L.d_signs, s, true);
+                        pf_prof_mark(b, PF_DOWN);
+                        moe_down_mma(down_e, 0, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                     } else if (p.moe_q8) {
                         moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                         moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
@@ -2048,6 +2058,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         if (lchk) lat_check(p.latu, (size_t) C * N, false, 64, (int) l, C, s);
                         lat_dump(p, (int) l, C, s);   // edge0_patch4.py (FNX_LAT_DUMP)
                     }
+                } else if (gu_e.ff) {
+                    p100_tq_hadamard(p.mixed, p.tq_xh, C, N, L.gu_signs, s, true);
+                    moe_gate_up_mma(gu_e, 0, p.jobs_gu, p.njobs, pf_jobs_, p.tq_xh, p.gu, s);
+                    p100_tq_swiglu(p.gu, p.h16, P, down_e.n_in, p.topi, down_e.ff, L.d_signs, s, true);
+                    pf_prof_mark(b, PF_DOWN);
+                    moe_down_mma(down_e, 0, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                 } else if (p.moe_q8) {
                     moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                     moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);

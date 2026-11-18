@@ -698,6 +698,59 @@ struct Up {
         w.p = put<uint8_t>(h.data(), h.size());
         return w;
     }
+    // Gyro shards have expert-dependent widths: no fixed expert stride or cache slots.
+    DW gyro_experts(const Tensor& a, const Tensor* b, int card, int layer,
+                    const std::vector<std::vector<char>>& resident, const FFSlice* dff) {
+        const bool gu = b != nullptr;
+        std::vector<size_t> offsets(NEXP);
+        size_t sizes[2] = {};
+        for (int e = 0; e < NEXP; ++e) {
+            const FFSlice s = gyro_ff_slice(card, e);
+            const size_t width = (size_t) (s.hi - s.lo);
+            const size_t bytes = gu ? 2 * width * (N / 128 * 26) : N * (width / 128 * 30);
+            const int cold = !resident.empty() && !resident[(size_t) layer][(size_t) e];
+            offsets[(size_t) e] = sizes[cold];
+            sizes[cold] += bytes;
+        }
+        std::vector<uint8_t> hot(sizes[0]), unused;
+        const char* mapped = nullptr;
+        uint8_t* cold = sizes[1] ? expert_buf(sizes[1], &mapped, unused) : nullptr;
+        void* cold_device = nullptr;
+        if (cold) ck(cudaHostGetDevicePointer(&cold_device, cold, 0), "map Gyro experts");
+        for (int e = 0; e < NEXP; ++e) {
+            const FFSlice s = gyro_ff_slice(card, e);
+            const size_t width = (size_t) (s.hi - s.lo);
+            const bool is_cold = !resident.empty() && !resident[(size_t) layer][(size_t) e];
+            uint8_t* dst = (is_cold ? cold : hot.data()) + offsets[(size_t) e];
+            if (gu) {
+                constexpr size_t row = N / 128 * 26;
+                const size_t src = ((size_t) e * FF + s.lo) * row;
+                std::memcpy(dst, a.data + src, width * row);
+                std::memcpy(dst + width * row, b->data + src, width * row);
+            } else {
+                constexpr size_t src_row = FF / 128 * 30;
+                const size_t row = width / 128 * 30;
+                for (int r = 0; r < N; ++r)
+                    std::memcpy(dst + (size_t) r * row,
+                                a.data + ((size_t) e * N + r) * src_row + (size_t) s.lo / 128 * 30, row);
+            }
+        }
+        uint8_t* device = sizes[0] ? put<uint8_t>(hot.data(), sizes[0]) : nullptr;
+        std::vector<const char*> ptrs(NEXP);
+        for (int e = 0; e < NEXP; ++e) {
+            const bool is_cold = !resident.empty() && !resident[(size_t) layer][(size_t) e];
+            const char* base = is_cold ? (const char*) cold_device : (const char*) device;
+            ptrs[(size_t) e] = base + offsets[(size_t) e];
+        }
+        DW w;
+        w.type = a.type;
+        w.n_in = gu ? N : 384;
+        w.n_out = gu ? 2 * 384 : N;
+        w.row_bytes = gu ? N / 128 * 26 : 0;
+        w.ep = put<const char*>(ptrs.data(), ptrs.size() * sizeof(ptrs[0]));
+        w.ff = dff;
+        return w;
+    }
     // per expert: rows [r0, r1) (gate / up), expert-major
     static void row_range(const Tensor& t, int r0, int r1) {
         if (r0 < 0 || r1 <= r0 || r1 > t.ne[1])
@@ -922,7 +975,8 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 const int32_t* g_lat_labels = nullptr;
 
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts, const std::vector<std::vector<char>>& perm = {}) {
+               Store* store, bool host_experts, const std::vector<std::vector<char>>& perm,
+               const GyroFold* gyro, int card) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
     if (!perm.empty()) {
@@ -974,6 +1028,16 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
     c.L.resize(NL);
     std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0), hdn(hgu.size());   // the experts' host copies
+    const FFSlice* gyro_ff = nullptr;
+    const float* gyro_gu = nullptr;
+    const float* gyro_down = nullptr;
+    if (gyro) {
+        std::vector<FFSlice> slices(NEXP);
+        for (int e = 0; e < NEXP; ++e) slices[(size_t) e] = gyro_ff_slice(card, e);
+        gyro_ff = up.put<FFSlice>(slices.data(), slices.size() * sizeof(FFSlice));
+        gyro_gu = up.put<float>(gyro->gu.data(), gyro->gu.size() * sizeof(float));
+        gyro_down = up.put<float>(gyro->down.data(), gyro->down.size() * sizeof(float));
+    }
     for (int l = 0; l < NL; ++l) {
         LayerW& w = c.L[l];
         const char** hg = host_experts ? hgu.data() + (size_t) l * NEXP : nullptr;
@@ -1025,7 +1089,12 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.idx_kn = up.f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
         }
         const char* pr = perm.empty() ? nullptr : perm[(size_t) l].data();
-        if (g_lat_labels) {   // edge0_patch.py: Edge0's latent experts, D and U, labels and tail scales
+        if (gyro) {
+            w.gu_signs = gyro_gu;
+            w.d_signs = gyro_down;
+            w.gu_e = up.gyro_experts(L(l, "ffn_gate_exps.weight"), &L(l, "ffn_up_exps.weight"), card, l, resident, gyro_ff);
+            w.down_e = up.gyro_experts(L(l, "ffn_down_exps.weight"), nullptr, card, l, resident, gyro_ff);
+        } else if (g_lat_labels) {   // edge0_patch.py: Edge0's latent experts, D and U, labels and tail scales
             if (c.ff0 % 64 || c.ff1 % 64) throw std::runtime_error("FNX_LATENT: a card's ff range is not in NVFP4's 64-value blocks");
             const Tensor& lb = L(l, "lat_exps");
             w.gu_e = up.lat_rows2(lb, c.ff0, c.ff1, w.gu_e_stride, hg, pr, pr ? c.perm_gu.data() + (size_t) l * NEXP : nullptr);
@@ -1096,7 +1165,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
     st.done(NL);
-    if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
+    if (!gyro && !resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
         const size_t before = c.bytes;
         Up ue{c, store, &c.expert_mem};
         ue.expert_cache(resident, hgu, hdn, arena_score, perm);
@@ -1442,7 +1511,7 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
 // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
 static void check_supported(const Gguf& g) {
     const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S, T_IQ2_XXS, T_IQ1_M,
-                           T_NVFP4};   // NVFP4: Edge0's latent experts (edge0_patch.py)
+                           T_NVFP4, T_GYRO_GU, T_GYRO_DOWN};   // NVFP4: Edge0's latent experts (edge0_patch.py)
     for (const auto& kv : g.tensors()) {
         const std::string& n = kv.first;
         if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;
@@ -1453,6 +1522,13 @@ static void check_supported(const Gguf& g) {
 }
 
 Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
+    const bool gyro = is_gyro(g);
+    GyroFold fold;
+    if (gyro) {
+        if (NCARD != 2 || how != Load::PLAIN)
+            throw std::runtime_error("unsupported Gyro: requires the two-card standalone engine");
+        fold = gyro_fold(g);
+    }
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;
@@ -1530,7 +1606,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }
 #else
     ple_table = &g.t("per_layer_token_embd.weight");
-    if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
+    if (tok_embd->type != T_Q8_0 && !(gyro && tok_embd->type == T_Q6_K))
+        throw std::runtime_error("fnx: token_embd.weight is not a supported host embedding type");
     if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
         throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
     vocab = (int) tok_embd->ne[1];
@@ -1654,7 +1731,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         th.emplace_back([&, c] {
             try {
                 load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                          how == Load::HOLD || !resident.empty(), perm);
+                          !gyro && (how == Load::HOLD || !resident.empty()), perm, gyro ? &fold : nullptr, c);
             } catch (const std::exception& e) {
                 errs[c] = e.what();
                 st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
@@ -1710,6 +1787,30 @@ void Model::choose_residency() {
     resident.clear();
     score.clear();
     perm.clear();
+    if (is_gyro(g)) {
+        arena = false;
+        const char* arena_s = std::getenv("FNX_ARENA");
+        if (arena_s && std::strcmp(arena_s, "0"))
+            throw std::runtime_error("fnx: Gyro does not support FNX_ARENA");
+        if (std::getenv("FNX_EXPERT_DYN_GIB"))
+            throw std::runtime_error("fnx: Gyro does not support FNX_EXPERT_DYN_GIB");
+        const char* ram_s = std::getenv("FNX_EXPERT_RAM_GIB");
+        if (!ram_s || !std::strcmp(ram_s, "off")) return;
+        char* end = nullptr;
+        const double gib = std::strtod(ram_s, &end);
+        if (end == ram_s || *end || !std::isfinite(gib) || gib < 0)
+            throw std::runtime_error("fnx: Gyro FNX_EXPERT_RAM_GIB must be a nonnegative GiB value or off");
+        if (gib == 0) return;
+        constexpr size_t expert_bytes = 2 * FF * (N / 128 * 26) + N * (FF / 128 * 30);
+        const double count = std::ceil(gib * 1073741824.0 / expert_bytes);
+        if (count > NL * NEXP)
+            throw std::runtime_error("fnx: Gyro FNX_EXPERT_RAM_GIB exceeds the total expert size");
+        resident.assign(NL, std::vector<char>(NEXP, 1));
+        for (int i = 0; i < (int) count; ++i) resident[(size_t) (i % NL)][(size_t) (i / NL)] = 0;
+        std::fprintf(stderr, "fnx: Gyro static mapped experts: %.3f GiB across both cards (%d experts)\n",
+                     count * expert_bytes / 1073741824.0, (int) count);
+        return;
+    }
     // prod's settings are the defaults: the arena, the coldest 3 GiB of experts in RAM, ranked by
     // data/expert-routes.bin (expert use tallied over an agentic code-review panel).
     // FNX_ARENA=0 and FNX_EXPERT_RAM_GIB=off together: every expert in VRAM, no expert cache
@@ -1850,7 +1951,7 @@ void model_loaded(Model& m) {
     malloc_trim(0);
     // FNX_PLE_RAM=0 (64 GB of RAM; the M40 port's): the PLE table (26.8 GiB) stays in the file, read through the page cache as Strata's
     // own engine does: random access (no read-around of 128 KiB a fault), and its file's cached pages are kept
-    const bool ple_ram = env_int("FNX_PLE_RAM", 1) != 0;
+    const bool ple_ram = env_int("FNX_PLE_RAM", is_gyro(m.g) ? 0 : 1) != 0;
     const int ple_shard = m.ple_table ? m.ple_table->shard : -1;
     {   // after everything else: with the converted tensors gone the load's peak stays about 9 GiB lower, and the kernel has no reason to swap
         const auto t1 = std::chrono::steady_clock::now();
@@ -1959,6 +2060,7 @@ void vram_step(const char* what) {
 }
 
 void Model::place_experts() {
+    if (is_gyro(g)) throw std::runtime_error("fnx: Gyro expert placement is static; restart with a larger FNX_EXPERT_RAM_GIB");
     choose_residency();
     if (!perm.empty())
         throw std::runtime_error("fnx: FNX_EXPERT_DYN_GIB: the permanent experts have no host copy, so they cannot be placed again "
@@ -2030,8 +2132,8 @@ void card_fields(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
-// 1008: the permanent experts (perm_*, ExpertCache n_dyn; FNX_EXPERT_DYN_GIB) are not in card_fields: the holder never has them
-static_assert(sizeof(CardW) == 1008, "CardW changed: put what load_card stores in card_fields, then update this size");
+// Gyro-only DW::ff pointers are not serialized: Gyro refuses holder/attach.
+static_assert(sizeof(CardW) == 1032, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>
@@ -2053,7 +2155,7 @@ void card_ptrs(CardW& c, F f) {
     for (const char*& p : c.ec_host_dn) f(p);
 }
 #if !FNX_27B
-static_assert(sizeof(LayerW) == 1000, "LayerW changed: put its new addresses in card_ptrs, then update this size");
+static_assert(sizeof(LayerW) == 1120, "LayerW changed: put its new addresses in card_ptrs, then update this size");
 #endif
 }  // namespace
 

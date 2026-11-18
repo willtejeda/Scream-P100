@@ -420,6 +420,10 @@ void p100_moe_rows_phase(const DW& A, size_t sa, const Job* jobs, const int* njo
 void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st,
                            const unsigned* done, const unsigned* want, const int* list, int layer, unsigned* err) {
     cudaStream_t s = (cudaStream_t) st;
+    if (A.type == T_GYRO_GU || A.type == T_GYRO_DOWN) {
+        tq_moe_launch(A, jobs, njobs, njobs_cap, T, x, out, phase, s);
+        return;
+    }
     if (A.n_in % 32 || A.n_in / 8 % 4) throw std::runtime_error("p100 moe rows: columns not in units of 32");
     RowArgs a{};
     a.t = tabs(s);

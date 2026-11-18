@@ -229,6 +229,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         ck(cudaEventCreate(&b->ev1), "event");
         own_event(b->ev1);
         const int P = MAXT * TOPK, ffs = w.ff1 - w.ff0;
+        const bool gyro = w.L[0].gu_e.ff != nullptr;
+        const int routed_ff = gyro ? w.L[0].down_e.n_in : ffs;
         b->R = dalloc<float>((size_t) MAXT * D);
         if (cvec_.last >= 0) {   // FNX_CVEC: this card's copy of the directions
             b->cvec = dalloc<float>((size_t) NL * N);
@@ -278,11 +280,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ck(cudaMemcpy(b->dense[T], &j, sizeof j, cudaMemcpyHostToDevice), "dense job");
         }
         if (w.ec.n_slots) b->cache_list = dalloc<int>(1 + P);
-        b->gu = dalloc<float>((size_t) (P + MAXT) * 2 * ffs);
+        b->gu = dalloc<float>((size_t) (P + MAXT) * 2 * routed_ff);
         b->part = dalloc<float>((size_t) (P + MAXT) * N);
-        if (p100_rows_on()) {
+        if (p100_rows_on() || gyro) {
             b->xh16 = dalloc<uint16_t>((size_t) MAXT * N);
-            b->h16 = dalloc<uint16_t>((size_t) (P + MAXT) * ffs);
+            b->h16 = dalloc<uint16_t>((size_t) (P + MAXT) * routed_ff);
         }
         if (std::getenv("FNX_LATENT")) {   // edge0_patch.py
             b->lxl = dalloc<float>((size_t) MAXT * LAT_W);
@@ -312,12 +314,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->best_v = dalloc<float>(MAXT);
         b->best_i = dalloc<int>(MAXT);
         b->am_keys = dalloc<unsigned long long>(MAXT);
-        if (c == 0 && env_flag("FNX_PREFETCH_PROBE")) {
+        if (!gyro && c == 0 && env_flag("FNX_PREFETCH_PROBE")) {
             b->probe_logits = dalloc<float>((size_t) MAXT * NEXP);
             b->probe_guess = dalloc<int>((size_t) NL * MAXT * TOPK);
             b->probe_cnt = dalloc<unsigned long long>(7);
         }
-        if (env_int("FNX_PREFETCH", 0) != 0 && b->dma && !env_flag("FNX_PREFETCH_PROBE")) {   // FNX_PREFETCH: every card
+        if (!gyro && env_int("FNX_PREFETCH", 0) != 0 && b->dma && !env_flag("FNX_PREFETCH_PROBE")) {   // fixed-stride expert cache
             b->pf_logits = dalloc<float>((size_t) MAXT * NEXP);
             b->pf_guess = dalloc<int>((size_t) MAXT * TOPK);
             b->pf_list = dalloc<int>((size_t) 1 + MAXT * TOPK);
@@ -1709,6 +1711,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     } else if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
     else if (b.xh16) {
         if (lat) lat_in();
+        else if (L.gu_e.ff) p100_tq_hadamard(b.mixed, b.xh16, T, N, L.gu_signs, b.st);
         else p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
         p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
@@ -1716,6 +1719,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (over) {
     } else if (b.xh16 && !sh_in) {
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
+        else if (L.down_e.ff) p100_tq_swiglu(b.gu, b.h16, P, L.down_e.n_in, b.topi, L.down_e.ff, L.d_signs, b.st);
         else swiglu_h16(b.gu, ffs, P, b.h16, b.st);
         p100_moe_rows(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, b.st);
     } else moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
