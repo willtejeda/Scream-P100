@@ -64,7 +64,7 @@ endif()
 set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
 set(_sp_engine
     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/p100_moe.cu ${_sp}/src/engine.cu
-    ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
+    ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp)
 if(_fnx_hip)
   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
 endif()
@@ -73,7 +73,7 @@ if(_fnx_hip)
 else()
   set(_fnx_lang CUDA)
 endif()
-set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp
+set_source_files_properties(${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp
                             ${_sp}/tools/sfnx.cpp PROPERTIES LANGUAGE ${_fnx_lang})
 if(_fnx_hip)
   set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/selftest.cu PROPERTIES LANGUAGE HIP)
@@ -94,8 +94,9 @@ foreach(_n ${STRATA_SPLIT_CARDS})
     message(FATAL_ERROR "STRATA_SPLIT_CARDS: 2, 3 or 4, not ${_n}")
   endif()
   set(_t strata-split-${_n})
-  add_executable(${_t} ${_sp_engine} ${_sp_kparts})
+  add_executable(${_t} ${_sp}/tools/sfnx.cpp)
   if(_fnx_hip)
+    target_sources(${_t} PRIVATE ${_sp_engine} ${_sp_kparts})
     # HIP: src/hip first (cuda.h, mma.h stand-ins), the force-included fnx_hip.h after the tree's cuda_runtime.h shim
     target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda
                                ${STRATA_GGML_DIR}/ggml/src ${STRATA_GGML_DIR}/ggml/include)
@@ -108,18 +109,21 @@ foreach(_n ${STRATA_SPLIT_CARDS})
     target_link_libraries(${_t} PRIVATE Threads::Threads)
     continue()
   endif()
-  target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
+  # Keep the engine and its launchers identical in the server, test driver and GPU parity test.
+  set(_core ${_t}-core)
+  add_library(${_core} STATIC ${_sp_engine} ${_sp_kparts})
+  target_include_directories(${_core} PUBLIC ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
                              ${STRATA_GGML_DIR}/ggml/include)
-  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
+  target_compile_definitions(${_core} PUBLIC FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
                              FNX_DIR="${_sp}")
-  target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
-  set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-                        CXX_STANDARD 17)
+  target_compile_options(${_core} PUBLIC $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   find_package(Threads REQUIRED)
   find_package(CUDAToolkit REQUIRED)
-  target_link_libraries(${_t} PRIVATE CUDA::cublas CUDA::cuda_driver Threads::Threads)
+  target_link_libraries(${_core} PUBLIC CUDA::cublas CUDA::cuda_driver Threads::Threads)
+  target_link_libraries(${_t} PRIVATE ${_core})
   # libcudart shared: every runtime call the binary can make is then visible to `nm -D --undefined-only` (the no-peer test reads it)
-  set_target_properties(${_t} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  set_target_properties(${_core} ${_t} PROPERTIES CUDA_RUNTIME_LIBRARY Shared CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real"
+                        CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
 endforeach()
 
 # the CPU unit tests sFNX ships (split rule, ring plan, card checks, batch plan, rope, input parser): plain C++, no GPU
@@ -151,16 +155,24 @@ if(STRATA_BUILD_TESTS)
   set_target_properties(split_moe_tile_test PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CXX_STANDARD 17)
   target_link_libraries(split_moe_tile_test PRIVATE Threads::Threads)
   # fnx_run: sFNX's test driver (teacher-forced logits to an .lgr file, prompt/decode checks), the same engine objects with its own main
-  set(_sp_run_src ${_sp_engine})
-  list(REMOVE_ITEM _sp_run_src ${_sp}/tools/sfnx.cpp)
-  add_executable(split_fnx_run ${_sp_run_src} ${_sp}/tools/fnx_run.cpp ${_sp_kparts})
-  set_source_files_properties(${_sp}/tools/fnx_run.cpp PROPERTIES LANGUAGE CUDA)
-  target_include_directories(split_fnx_run PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
-                             ${STRATA_GGML_DIR}/ggml/include)
-  target_compile_definitions(split_fnx_run PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_DIR="${_sp}")
-  target_compile_options(split_fnx_run PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
-  set_target_properties(split_fnx_run PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
-  find_package(CUDAToolkit REQUIRED)
-  target_link_libraries(split_fnx_run PRIVATE CUDA::cublas CUDA::cuda_driver Threads::Threads)
-  set_target_properties(split_fnx_run PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  if(NOT _fnx_hip)
+    add_executable(split_fnx_run ${_sp}/tools/fnx_run.cpp)
+    set_source_files_properties(${_sp}/tools/fnx_run.cpp PROPERTIES LANGUAGE CUDA)
+    target_link_libraries(split_fnx_run PRIVATE strata-split-${_n0}-core)
+    set_target_properties(split_fnx_run PROPERTIES CUDA_RUNTIME_LIBRARY Shared CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real"
+                          CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
+    if(STRATA_SPLIT_ARCH STREQUAL "60" AND TARGET strata-split-2-core)
+      add_executable(gyro_memory_plan ${_sp}/tools/gyro_memory_plan.cpp ${_sp}/src/gguf.cpp)
+      target_include_directories(gyro_memory_plan PRIVATE ${_sp}/src ${CUDAToolkit_INCLUDE_DIRS})
+      target_compile_definitions(gyro_memory_plan PRIVATE FNX_NCARD=2 FNX_ARCH=60 FNX_27B=0)
+      target_compile_features(gyro_memory_plan PRIVATE cxx_std_17)
+      target_link_libraries(gyro_memory_plan PRIVATE Threads::Threads)
+
+      # GPU parity requires the real model and two P100s; deliberately not a ctest.
+      add_executable(tqk_rows_test ${_sp}/tools/tqk_rows_test.cu)
+      target_link_libraries(tqk_rows_test PRIVATE strata-split-2-core)
+      set_target_properties(tqk_rows_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared CUDA_ARCHITECTURES "60-real"
+                            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+    endif()
+  endif()
 endif()

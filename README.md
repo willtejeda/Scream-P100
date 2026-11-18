@@ -434,8 +434,24 @@ Each compile job takes 1-2 GB of RAM. Do not build on the machine while the engi
 and a build beside it once hung our server.
 
 The rebuilt binary will not be byte-identical to ours, because the source path is compiled in (the default location of
-`engine/data/`). Its code is the same: [docs/PROVENANCE.md](docs/PROVENANCE.md) lists the SHA-256 of every source file of
-our binary, and the copies here match them.
+`engine/data/`). [docs/PROVENANCE.md](docs/PROVENANCE.md) records the source hashes for the original port, before
+the Gyro-S changes below.
+
+### Gyro-S (Phase 1, GPU verification pending)
+
+The two-card `sm_60` build accepts the Gyro-S GGUF: TQK6 gate/up and TQK7 down,
+with explicit `prism.hadamard.*` signs from GGUF metadata. Each expert is split
+at a 128-value boundary; even experts use 384/256 and odd experts use 256/384.
+`STRATA_BUILD_TESTS=ON` adds `build/split/gyro_memory_plan MODEL.gguf` (CPU,
+metadata only) and `build/split/tqk_rows_test MODEL.gguf` (two GPUs). Use
+`split_fnx_run` for a standalone smoke without a drafter. The lab's shared
+model images and the server integration are not part of this port.
+
+Compact experts alone are 12.012 GiB per card. For the first smoke set
+`FNX_EXPERT_RAM_GIB=3` to place roughly 3 GiB total across both cards in
+mapped host memory, not the legacy slot cache. The PLE table stays file-backed
+by default for Gyro-S. Allow room beyond the planner's subtotal for live GDN
+state, prompt scratch, and CUDA runtime allocations.
 
 ## Prepare the model files (what setup.sh does)
 
@@ -676,7 +692,7 @@ python3 tune/tune.py --data /data/flash-next --screen           # 2-3 hours, one
 
 ## Known limitations
 
-- **Only these files.** The port's P100 expert kernels cover the expert types IQ3_S, IQ3_XXS, IQ2_S, IQ4_XS, IQ4_NL,
+- **Specific formats only.** In addition to Gyro-S’s TQK6/TQK7 layout above, the port's P100 expert kernels cover IQ3_S, IQ3_XXS, IQ2_S, IQ4_XS, IQ4_NL,
   Q4_0, IQ2_XXS and IQ1_M, since 13 Nov Q4_K, Q5_K, Q5_1 and Q8_0 (UD-Q4_K_XL's), and since 15 Nov NVFP4 for Edge0's
   latent experts (in Edge0's own file layout only, through `FNX_LATENT`; Edge0's Q3_K build is not supported). Files with other expert
   types (Q6_K, Q3_K, Q2_K, ...) get none of them: writing falls back to Strata's original kernels, and reading a prompt
