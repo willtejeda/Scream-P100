@@ -698,16 +698,20 @@ struct Up {
         w.p = put<uint8_t>(h.data(), h.size());
         return w;
     }
-    // Gyro shards have expert-dependent widths: no fixed expert stride or cache slots.
-    DW gyro_experts(const Tensor& a, const Tensor* b, int card, int layer,
-                    const std::vector<std::vector<char>>& resident, const FFSlice* dff) {
-        const bool gu = b != nullptr;
+    // Gyro shards have expert-dependent widths: no fixed expert stride or cache slots. Each card's slice of an expert is
+    // one blob, [gate rows | up rows | down rows] (p100k's native expert layout at n_ff = the slice width), so the
+    // grouped int8 decode kernels (strata::kernels::native_expert_grouped) can take it; gu_e.ep[e] is the blob and
+    // down_e.ep[e] = blob + 2 * width * gate/up row bytes, as before for the FP16 kernels.
+    void gyro_experts(const Tensor& gate, const Tensor& upt, const Tensor& down, int card, int layer,
+                      const std::vector<std::vector<char>>& resident, const FFSlice* dff, DW& gu_out, DW& dn_out) {
+        constexpr size_t gu_row = N / 128 * 26;
+        constexpr size_t src_row = FF / 128 * 30;
         std::vector<size_t> offsets(NEXP);
         size_t sizes[2] = {};
         for (int e = 0; e < NEXP; ++e) {
             const FFSlice s = gyro_ff_slice(card, e);
             const size_t width = (size_t) (s.hi - s.lo);
-            const size_t bytes = gu ? 2 * width * (N / 128 * 26) : N * (width / 128 * 30);
+            const size_t bytes = 2 * width * gu_row + N * (width / 128 * 30);
             const int cold = !resident.empty() && !resident[(size_t) layer][(size_t) e];
             offsets[(size_t) e] = sizes[cold];
             sizes[cold] += bytes;
@@ -722,34 +726,38 @@ struct Up {
             const size_t width = (size_t) (s.hi - s.lo);
             const bool is_cold = !resident.empty() && !resident[(size_t) layer][(size_t) e];
             uint8_t* dst = (is_cold ? cold : hot.data()) + offsets[(size_t) e];
-            if (gu) {
-                constexpr size_t row = N / 128 * 26;
-                const size_t src = ((size_t) e * FF + s.lo) * row;
-                std::memcpy(dst, a.data + src, width * row);
-                std::memcpy(dst + width * row, b->data + src, width * row);
-            } else {
-                constexpr size_t src_row = FF / 128 * 30;
-                const size_t row = width / 128 * 30;
-                for (int r = 0; r < N; ++r)
-                    std::memcpy(dst + (size_t) r * row,
-                                a.data + ((size_t) e * N + r) * src_row + (size_t) s.lo / 128 * 30, row);
-            }
+            const size_t src = ((size_t) e * FF + s.lo) * gu_row;
+            std::memcpy(dst, gate.data + src, width * gu_row);
+            std::memcpy(dst + width * gu_row, upt.data + src, width * gu_row);
+            uint8_t* dd = dst + 2 * width * gu_row;
+            const size_t row = width / 128 * 30;
+            for (int r = 0; r < N; ++r)
+                std::memcpy(dd + (size_t) r * row, down.data + ((size_t) e * N + r) * src_row + (size_t) s.lo / 128 * 30, row);
         }
         uint8_t* device = sizes[0] ? put<uint8_t>(hot.data(), sizes[0]) : nullptr;
-        std::vector<const char*> ptrs(NEXP);
+        std::vector<const char*> pg(NEXP), pd(NEXP);
         for (int e = 0; e < NEXP; ++e) {
+            const FFSlice s = gyro_ff_slice(card, e);
+            const size_t width = (size_t) (s.hi - s.lo);
             const bool is_cold = !resident.empty() && !resident[(size_t) layer][(size_t) e];
             const char* base = is_cold ? (const char*) cold_device : (const char*) device;
-            ptrs[(size_t) e] = base + offsets[(size_t) e];
+            pg[(size_t) e] = base + offsets[(size_t) e];
+            pd[(size_t) e] = pg[(size_t) e] + 2 * width * gu_row;
         }
-        DW w;
-        w.type = a.type;
-        w.n_in = gu ? N : 384;
-        w.n_out = gu ? 2 * 384 : N;
-        w.row_bytes = gu ? N / 128 * 26 : 0;
-        w.ep = put<const char*>(ptrs.data(), ptrs.size() * sizeof(ptrs[0]));
-        w.ff = dff;
-        return w;
+        gu_out = DW{};
+        gu_out.type = gate.type;
+        gu_out.n_in = N;
+        gu_out.n_out = 2 * 384;
+        gu_out.row_bytes = gu_row;
+        gu_out.ep = put<const char*>(pg.data(), pg.size() * sizeof(pg[0]));
+        gu_out.ff = dff;
+        dn_out = DW{};
+        dn_out.type = down.type;
+        dn_out.n_in = 384;
+        dn_out.n_out = N;
+        dn_out.row_bytes = 0;
+        dn_out.ep = put<const char*>(pd.data(), pd.size() * sizeof(pd[0]));
+        dn_out.ff = dff;
     }
     // per expert: rows [r0, r1) (gate / up), expert-major
     static void row_range(const Tensor& t, int r0, int r1) {
@@ -1092,8 +1100,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         if (gyro) {
             w.gu_signs = gyro_gu;
             w.d_signs = gyro_down;
-            w.gu_e = up.gyro_experts(L(l, "ffn_gate_exps.weight"), &L(l, "ffn_up_exps.weight"), card, l, resident, gyro_ff);
-            w.down_e = up.gyro_experts(L(l, "ffn_down_exps.weight"), nullptr, card, l, resident, gyro_ff);
+            up.gyro_experts(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), L(l, "ffn_down_exps.weight"), card, l,
+                            resident, gyro_ff, w.gu_e, w.down_e);
         } else if (g_lat_labels) {   // edge0_patch.py: Edge0's latent experts, D and U, labels and tail scales
             if (c.ff0 % 64 || c.ff1 % 64) throw std::runtime_error("FNX_LATENT: a card's ff range is not in NVFP4's 64-value blocks");
             const Tensor& lb = L(l, "lat_exps");

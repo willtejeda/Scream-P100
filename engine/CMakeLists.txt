@@ -64,7 +64,14 @@ endif()
 set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
 set(_sp_engine
     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/p100_moe.cu ${_sp}/src/engine.cu
-    ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp)
+    ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/src/gyro_i8.cu)
+# Gyro-S decode experts on Strata p100k's int8 grouped kernels (gyro_i8.cu): p100k's headers and its compiled
+# iq_kernels object (self-contained: CUDA runtime + libc). Prototype link for the go/no-go; build p100k's build-sm60 first.
+set(STRATA_P100K_DIR "$ENV{HOME}/Inference/.worktrees/strata-p100k" CACHE PATH "Strata p100k tree (headers, build-sm60)")
+set(_p100k_iq_obj "${STRATA_P100K_DIR}/build-sm60/CMakeFiles/strata_kernels.dir/src/kernels/cuda/iq_kernels.cu.o")
+if(NOT EXISTS "${_p100k_iq_obj}")
+  message(FATAL_ERROR "gyro_i8: ${_p100k_iq_obj} not found (build Strata p100k's build-sm60, or set STRATA_P100K_DIR)")
+endif()
 if(_fnx_hip)
   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
 endif()
@@ -120,6 +127,8 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   find_package(Threads REQUIRED)
   find_package(CUDAToolkit REQUIRED)
   target_link_libraries(${_core} PUBLIC CUDA::cublas CUDA::cuda_driver Threads::Threads)
+  target_include_directories(${_core} PRIVATE ${STRATA_P100K_DIR}/include)
+  target_sources(${_core} PRIVATE ${_p100k_iq_obj})
   target_link_libraries(${_t} PRIVATE ${_core})
   # libcudart shared: every runtime call the binary can make is then visible to `nm -D --undefined-only` (the no-peer test reads it)
   set_target_properties(${_core} ${_t} PROPERTIES CUDA_RUNTIME_LIBRARY Shared CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real"

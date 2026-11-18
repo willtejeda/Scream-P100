@@ -47,6 +47,7 @@ struct CardBuf {
     Job *jobs_gu, *jobs_dn, *dense[MAXT + 1];
     float *gu, *part;
     uint16_t *xh16 = nullptr, *h16 = nullptr;   // FNX_P100_ROWS: mixed and h as FP16, for the row kernel
+    struct GyroI8* gi8 = nullptr;                // Gyro-S: decode experts on p100k's int8 grouped kernels (gyro_i8.cu)
     // edge0_patch.py (FNX_LATENT): D's output, its f16 rows (t * LAT_G + group), z and its q8_1, U's output [T][N]
     float *lxl = nullptr, *lz = nullptr, *latu = nullptr;
     uint16_t* lxl16 = nullptr;

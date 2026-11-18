@@ -6,6 +6,7 @@
 #include "env.hpp"
 #include "peer_probe.hpp"
 #include "p100_over.hpp"
+#include "gyro_i8.hpp"
 
 #include <cuda_runtime.h>
 #include <sys/mman.h>
@@ -286,6 +287,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->xh16 = dalloc<uint16_t>((size_t) MAXT * N);
             b->h16 = dalloc<uint16_t>((size_t) (P + MAXT) * routed_ff);
         }
+        if (gyro && gyro_i8_on()) b->gi8 = gyro_i8_make(c, w.L[0].d_signs);   // (not freed: lives as long as the engine)
         if (std::getenv("FNX_LATENT")) {   // edge0_patch.py
             b->lxl = dalloc<float>((size_t) MAXT * LAT_W);
             b->lxl16 = dalloc<uint16_t>((size_t) MAXT * LAT_W);
@@ -1672,6 +1674,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         } else if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
     }
     prof_mark(b, PK_GU);
+    const bool gi8 = !over && !sh_in && !lat && b.gi8 != nullptr && L.gu_e.ff != nullptr;   // Gyro-S on the int8 grouped kernels
     if (over) {
         // first the experts that stayed in VRAM, while the copy runs; then wait for it, and the copied ones
         if (lat) lat_in();
@@ -1709,6 +1712,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
                                   p100_dma_want_ptr(b.dma), b.cache_list, lyr, p100_dma_err_ptr(b.dma));
         else p100_moe_rows_phase(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 2, b.st);
     } else if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
+    else if (gi8) gyro_i8_moe(b.gi8, b.mixed, T, L.gu_signs, b.jobs_gu, b.njobs, L.gu_e.ep, b.part, b.st);   // gate/up, SwiGLU, down
     else if (b.xh16) {
         if (lat) lat_in();
         else if (L.gu_e.ff) p100_tq_hadamard(b.mixed, b.xh16, T, N, L.gu_signs, b.st);
@@ -1716,7 +1720,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     if (!over) prof_mark(b, PK_DOWN);
-    if (over) {
+    if (over || gi8) {
     } else if (b.xh16 && !sh_in) {
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
         else if (L.down_e.ff) p100_tq_swiglu(b.gu, b.h16, P, L.down_e.n_in, b.topi, L.down_e.ff, L.d_signs, b.st);
