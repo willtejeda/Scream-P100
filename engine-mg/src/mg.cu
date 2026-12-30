@@ -848,13 +848,31 @@ struct Engine {
     // part's copy (second stream st2) overlaps the next part's product; the same products, the same bits (default 4)
     int xdma = env("MG_XDMA") ? std::atoi(env("MG_XDMA")) : 1;
     int xsplit = env("MG_XSPLIT") ? std::max(1, std::min(4, std::atoi(env("MG_XSPLIT")))) : 4;   // 20 Dec: 1 314, 2 322, 4 326 tok/s
+    // MG_XHALF=1 (30 Dec): the partials cross in 16 bits each (mg_xq.cuh's words: 15-bit integers under a common power of two) instead of f32: half of
+    // the bytes, for a card behind a narrow link (x4). A slot of dinbox then holds the other card's words in its first half and this card's own, on
+    // their way out, in its second half, so it takes no more memory. Not the same bits as f32; both cards still hold the same residual
+    int xhalf = env("MG_XHALF") ? (std::atoi(env("MG_XHALF")) != 0) : 0;
+    float* xslot(Card& K, unsigned k, size_t row) { return K.dinbox + (size_t) (k % XSLOTS) * M.tmax * N + (row >> xhalf); }
+    // n tokens' partials from row on, ready to be sent: packed on st, or as they are
+    const float* xpack(Card& K, unsigned k, size_t row, int n, cudaStream_t st) {
+        if (!xhalf) return K.part + row;
+        float* out = xslot(K, k, row) + (size_t) M.tmax * N / 2;
+        k_rq_pack<<<cdiv(n * XQN, 128), 128, 0, st>>>(K.part + row, (uint4*) out, n * XQN);
+        return out;
+    }
+    void xcopy(int c, unsigned k, size_t row, int n, const float* from, cudaStream_t cp) {
+        CK(cudaMemcpyPeerAsync(xslot(M.cards[1 - c], k, row), 1 - c, from, c, ((size_t) n * N * 4) >> xhalf, cp));
+    }
+    void xadd(Card& K, int c, unsigned k, size_t row, int n, float* x, const float* pw, const float* wn, float* xa, __half* xa16, cudaStream_t st) {
+        if (xhalf) k_join_rq<<<n, 1024, 0, st>>>(K.part + row, (const uint4*) xslot(K, k, row), x, pw, wn, xa, xa16);
+        else k_join_dma<<<n, 1024, 0, st>>>(K.part + row, xslot(K, k, row), c, x, pw, wn, xa, xa16);
+    }
     std::atomic<unsigned> rec[NC] = {};
     void xjoin_dma(Card& K, int c, int T, const float* pw, const float* wn, float* xa, __half* xa16, const Mat* W = nullptr,
                    const __half* X = nullptr, float* xres = nullptr) {   // xres: the residual rows (K.x)
         if (!xres) xres = K.x;
         Card& O = M.cards[1 - c];
         const unsigned k = K.jk++;
-        const size_t off = (size_t) (k % XSLOTS) * M.tmax * N;
         const int H = W ? std::min(xsplit, cdiv(T, 64)) : 1;
         if (H > 1) {
             const int part = cdiv(cdiv(T, 64), H) * 64, ldx = W->nb * QK;
@@ -862,21 +880,22 @@ struct Engine {
             for (int a = 0; a < T; a += part, ++h) {
                 const int b = std::min(T, a + part);
                 gemm_q4k(W->d, W->rows, W->nb, X + (size_t) a * ldx, b - a, K.part + (size_t) a * N, N, K.st);
+                const float* from = xpack(K, k, (size_t) a * N, b - a, K.st);
                 CK(cudaEventRecord(K.evg[h], K.st));
                 CK(cudaStreamWaitEvent(K.st2, K.evg[h], 0));
-                CK(cudaMemcpyPeerAsync(O.dinbox + off + (size_t) a * N, 1 - c, K.part + (size_t) a * N, c, (size_t) (b - a) * N * 4, K.st2));
+                xcopy(c, k, (size_t) a * N, b - a, from, K.st2);
             }
             CK(cudaEventRecord(K.evx[k % XSLOTS], K.st2));
             CK(cudaStreamWaitEvent(K.st, K.evx[k % XSLOTS], 0));   // this card's copies done before part is written again
         } else {
             if (W) gemm_q4k(W->d, W->rows, W->nb, X, T, K.part, N, K.st);
-            CK(cudaMemcpyPeerAsync(O.dinbox + off, 1 - c, K.part, c, (size_t) T * N * 4, K.st));
+            xcopy(c, k, 0, T, xpack(K, k, 0, T, K.st), K.st);
             CK(cudaEventRecord(K.evx[k % XSLOTS], K.st));
         }
         rec[c].store(k + 1, std::memory_order_release);
         while (rec[1 - c].load(std::memory_order_acquire) < k + 1) std::this_thread::yield();
         CK(cudaStreamWaitEvent(K.st, O.evx[k % XSLOTS], 0));
-        k_join_dma<<<T, 1024, 0, K.st>>>(K.part, K.dinbox + off, c, xres, pw, wn, xa, xa16);
+        xadd(K, c, k, 0, T, xres, pw, wn, xa, xa16, K.st);
     }
     // the chunk's T tokens at pos0 .. on card c (embeddings in hemb) into the card's stream: T == 1 the mat-vec path, else the products
     // (f16 tokens). Leaves xa (f32) = rms(x) output_norm of every token, and the last token's logits and argmax. dtok (one token): the
@@ -910,18 +929,19 @@ struct Engine {
     void half_join(Card& K, int c, int s, int t0, int n, const Mat& W, const __half* X, const float* pw, const float* wn) {
         Card& O = M.cards[1 - c];
         const unsigned k = K.hj[s]++;
-        const size_t row = (size_t) t0 * N, off = (size_t) (k % XSLOTS) * M.tmax * N + row;
+        const size_t row = (size_t) t0 * N;
         cudaStream_t st = K.hs[s], cp = K.hc[s];
         gemm_q4k(W.d, W.rows, W.nb, X, n, K.part + row, N, st);
+        const float* from = xpack(K, k, row, n, st);
         CK(cudaEventRecord(K.hp[s], st));
         CK(cudaStreamWaitEvent(cp, K.hp[s], 0));
-        CK(cudaMemcpyPeerAsync(O.dinbox + off, 1 - c, K.part + row, c, (size_t) n * N * 4, cp));
+        xcopy(c, k, row, n, from, cp);
         CK(cudaEventRecord(K.hx[s][k % XSLOTS], cp));
         CK(cudaStreamWaitEvent(st, K.hx[s][k % XSLOTS], 0));   // this card's copy is done before part is written again
         hrec[c][s].store(k + 1, std::memory_order_release);
         while (hrec[1 - c][s].load(std::memory_order_acquire) < k + 1) std::this_thread::yield();
         CK(cudaStreamWaitEvent(st, O.hx[s][k % XSLOTS], 0));
-        k_join_dma<<<n, 1024, 0, st>>>(K.part + row, K.dinbox + off, c, K.x + row, pw, wn, nullptr, K.xa16 + row);
+        xadd(K, c, k, row, n, K.x + row, pw, wn, nullptr, K.xa16 + row, st);
     }
     void enqueue_halves(int c, int pos0, int T, int need) {
         Card& K = M.cards[c];

@@ -72,6 +72,24 @@ __device__ __forceinline__ uint4 xq_wait(const uint4* p, unsigned k) {
     } while (w.x == XNIL || w.y == XNIL || w.z == XNIL || w.w == XNIL);
     return w;
 }
+// Reading's exchange in the same format (MG_XHALF=1, mg.cu): half of the bytes on the link. out: `words` words of eight neighbouring values each; part becomes what
+// the other card will read, so both cards add the same values and hold the same residual bit for bit
+__global__ void k_rq_pack(float* __restrict__ part, uint4* __restrict__ out, int words) {
+    const int w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= words) return;
+    float4* const p = (float4*) (part + (size_t) w * 8);
+    const float4 a = p[0], b = p[1];
+    float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    out[w] = xq_pack(v);
+    p[0] = make_float4(v[0], v[1], v[2], v[3]), p[1] = make_float4(v[4], v[5], v[6], v[7]);
+}
+// value i of packed words, as xq_unpack gives it
+__device__ __forceinline__ float rq_get(const uint4* __restrict__ p, size_t i) {
+    const uint4 w = __ldg(p + (i >> 3));
+    const int e = (int) ((w.x >> 30) + 3 * (w.y >> 30) + 9 * (w.z >> 30) + 27 * (w.w >> 30));
+    const uint32_t a = i & 4 ? (i & 2 ? w.w : w.z) : (i & 2 ? w.y : w.x);
+    return (float) ((int) (a << (i & 1 ? 2 : 17)) >> 17) * __uint_as_float((uint32_t) (127 - 14 - 56 + e) << 23);
+}
 // the block's four sums, for every thread, one barrier; red: one float4 a warp
 __device__ __forceinline__ float4 block_sum4(float4 a, float4* red) {
     const int lane = threadIdx.x & 31, nw = blockDim.x >> 5;
@@ -176,6 +194,46 @@ __global__ void __launch_bounds__(XQT) k_joinq(const float* __restrict__ part, s
         *(float4*) (x + row + base + 32) = make_float4(xx[4], xx[5], xx[6], xx[7]);
     }
     lr_part(P, t, NBN, kp, u, on, v, block_max1(on ? mx : 0.f, redm));
+}
+
+// k_join_dma with the other card's partials packed by k_rq_pack
+__global__ void __launch_bounds__(1024) k_join_rq(const float* __restrict__ part, const uint4* __restrict__ other, float* __restrict__ x,
+                                                  const float* __restrict__ pw, const float* __restrict__ wn, float* __restrict__ xa,
+                                                  __half* __restrict__ xa16) {
+    __shared__ float red[32];
+    const size_t row = (size_t) blockIdx.x * N;
+    constexpr int PT = (N + 1023) / 1024;
+    float s[PT], ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < PT; ++j) {
+        const int i = threadIdx.x + 1024 * j;
+        s[j] = 0.f;
+        if (i < N) {
+            s[j] = part[row + i] + rq_get(other, row + i);
+            ss = fmaf(s[j], s[j], ss);
+        }
+    }
+    const float sc = rsqrtf(block_sum(ss, red) / N + EPS_POST);
+    float ss2 = 0.f;
+#pragma unroll
+    for (int j = 0; j < PT; ++j) {
+        const int i = threadIdx.x + 1024 * j;
+        if (i < N) {
+            s[j] = x[row + i] + s[j] * sc * pw[i];
+            x[row + i] = s[j];
+            ss2 = fmaf(s[j], s[j], ss2);
+        }
+    }
+    const float sc2 = rsqrtf(block_sum(ss2, red) / N + EPS);
+#pragma unroll
+    for (int j = 0; j < PT; ++j) {
+        const int i = threadIdx.x + 1024 * j;
+        if (i < N) {
+            const float v = s[j] * sc2 * wn[i];
+            if (xa) xa[row + i] = v;
+            if (xa16) xa16[row + i] = __float2half(v);
+        }
+    }
 }
 
 }  // namespace mg
