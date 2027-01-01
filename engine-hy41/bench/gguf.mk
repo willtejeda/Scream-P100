@@ -19,3 +19,13 @@ CUDAFLAGS = -O3 -std=c++17 -arch=sm_60 -ccbin $(CXX) -lineinfo -diag-suppress 17
 experts: $(OUT)/mb_iq
 $(OUT)/mb_iq: bench/mb_iq.cu $(OBJECTS) $(wildcard src/*.cuh) src/hy41_shapes.h
 	$(NVCC) $(CUDAFLAGS) $< $(OBJECTS) -o $@
+
+.PHONY: plan engine
+plan: $(OUT)/mb_iq_plan
+engine: $(OUT)/hy41-iq
+$(OUT)/mb_iq_plan: bench/mb_iq_plan.cpp $(OBJECTS) src/hy41_iq_plan.hpp src/hy41_iq_dense.hpp src/hy41_engram.h
+	$(CXX) $(CPUFLAGS) $< $(OBJECTS) -o $@
+$(OUT)/hy41_cpu.o: CPUFLAGS += -mbmi2
+$(OUT)/hy41-iq: src/hy41.cu $(OBJECTS) $(OUT)/hy41_cpu.o $(wildcard src/*.cuh src/*.hpp src/*.h src/*.inc)
+	$(NVCC) $(CUDAFLAGS) -DHY41_GGUF=1 $< $(OBJECTS) $(OUT)/hy41_cpu.o -lpthread -lcublas -o $@
+-include $(OUT)/hy41_cpu.d

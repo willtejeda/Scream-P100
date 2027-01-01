@@ -21,6 +21,9 @@
 #include "hy41_power.hpp"
 #include "q4e_serve.hpp"
 #include "st_model.hpp"
+#ifdef HY41_GGUF
+#include "hy41_iq_run.cuh"
+#endif
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -359,7 +362,11 @@ struct Engine {
         while (left.load(std::memory_order_acquire)) __builtin_ia32_pause();
     }
 
+#ifdef HY41_GGUF
+    explicit Engine(const Args& x) : a(x) {}
+#else
     explicit Engine(const Args& x) : a(x), M(x.model) {}
+#endif
 
     // ---------------------------------------------------------------- loading
     const StTensor& need(const std::string& n, std::initializer_list<int64_t> sh) {
@@ -946,7 +953,11 @@ struct Engine {
     // The table (33 GiB) stays on the disk, and a new text needs 64 rows a token from places all over it, faster than a SATA SSD reads them. The rows of layers
     // 11, 21 and 31 come while the cards compute; layer 1 needs its own when a chunk has hardly begun. So its quarter of the table is read into page-locked RAM
     // while no prompt is read. In the page cache it did not stay: every 54 bytes that a new text needs bring 4 KiB, and 100,000 tokens later a quarter of it was gone
+#ifdef HY41_GGUF
+    static constexpr int EGB = EDIM / 32 * 17, KLOG = 24;
+#else
     static constexpr int EGB = EDIM / 32 * 18, KLOG = 24;   // bytes a row; rows a block (2^KLOG)
+#endif
     int keep = env_i("HY41_KEEP", 1);     // 0: not, 1: in the background, 2: before going on (tests)
     std::vector<uint8_t*> kept;           // its blocks (experts() takes them)
     std::atomic<uint64_t> kept_rows{0};   // the rows that are in them
@@ -1090,7 +1101,11 @@ struct Engine {
         const int n = NPLE * wT * 4;
         for (int k; (k = er_at.fetch_add(1)) < n;) {
             const int e = k / (wT * 4), t = k / 4 % wT;
+#ifdef HY41_GGUF
+            for (int c = k % 4 * 4; c < k % 4 * 4 + 4; ++c) iq::row(*et, eg_row(e, &hist[2 + t], c), hrow + ((size_t) (e * TW + t) * ECOL + c) * EDIM);
+#else
             for (int c = k % 4 * 4; c < k % 4 * 4 + 4; ++c) row_nl(row_at(eg_row(e, &hist[2 + t], c)), hrow + ((size_t) (e * TW + t) * ECOL + c) * EDIM);
+#endif
             if (er_left[e].fetch_sub(1, std::memory_order_acq_rel) == 1) { __atomic_store_n(hef + e * 16, seq, __ATOMIC_RELEASE); if (er_all.fetch_sub(1) == 1) t_eg += now_s() - t_win; }
         }
     }
@@ -1595,6 +1610,9 @@ struct Engine {
         }
         b.add(l.router, C.xn, N, C.logit, NE), b.add(l.rdown, C.xn, N, C.lat, LAT);   // what the host waits for goes first
         mv(C, b, T); lap(C, 12);
+#ifdef HY41_GGUF
+        iq_window(C, il, T);
+#else
         k_route<<<T, 512, 0, C.s>>>(C.logit, l.bias, C.lat, C.tab + il * NE, route(C, il), C.mail[il].there, seq); lap(C, 13);
         k_route_jobs<<<1, TW * TK, 0, C.s>>>(C.rt.sel, T, C.J); lap(C, 22);
         if (a.virt) cudaStreamQuery(C.s);
@@ -1602,6 +1620,7 @@ struct Engine {
         shared_down(C, il, T);
         late_here(C, il, T);
         sum_up(C, il, T);
+#endif
     }
     Route route(Card& C, int il) const {   // where a layer's picks go
         Route Q = C.rt;
@@ -1783,6 +1802,9 @@ struct Engine {
     bool in_window = false;
 #include "hy41_read.inc"
 #include "hy41_draft.inc"
+#ifdef HY41_GGUF
+#include "hy41_iq_load.inc"
+#endif
     std::vector<float> chk[NC];
     std::atomic<int> er_all{0};
     double t_eg = 0, t_win = 0;   // until a window's Engram rows are all there
@@ -1917,7 +1939,9 @@ struct Engine {
         in_window = true;
         crew([&](int i) {
             if (i < 2) launch(K[i]);
+#ifndef HY41_GGUF
             else if (i < 4) { if (lim > 1) serve(K[i - 2]); }
+#endif
             else if (lim > 1) {
                 eg_part();
             }
@@ -1931,6 +1955,9 @@ struct Engine {
 };
 }   // namespace hy41
 using namespace hy41;
+#ifdef HY41_GGUF
+#include "hy41_iq_main.inc"
+#else
 #include "hy41_serve.cuh"
 
 static Engine* g_e = nullptr;
@@ -2242,3 +2269,4 @@ int main(int argc, char** argv) {
         quit_with(1);
     }
 }
+#endif

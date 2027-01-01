@@ -73,7 +73,9 @@ size_t chunk_place(Card& C, int TC, uint8_t* base, int ng) {
     P.xh = h((size_t) TC * N), P.qh = h((size_t) TC * QLR), P.rw = h((size_t) (TC + SWA) * KROW), P.ps = h((size_t) nr * N), P.pr = h((size_t) nr * N), P.lat16 = h((size_t) TC * LAT);
     P.h16 = h((size_t) TC * FEC);
     P.mo = h((size_t) nr * LAT), P.mr = h((size_t) nr * LAT), P.mos = f(nr), P.mrs = f(nr);
+#ifndef HY41_GGUF
     for (int k = 0; k < xs_max; ++k) P.y[k] = f((size_t) pb * LAT), P.hv[k] = h((size_t) pb * FEC);
+#endif
     P.xs = f(TC), P.qs = f(TC), P.pss = f(nr), P.prs = f(nr), P.ls = f(TC), P.hs = f(TC), P.w = f((size_t) TC * TK), P.sel = (int*) f((size_t) TC * TK);
     P.grp = (int*) f((size_t) TC * TOPPOOL), P.nsel = (int*) f(TC);
     P.scr_b = (size_t) HS * 32 * (HD * 4 * 3 + KVL * 4 + KROW * 2 + KVL * 2 + HD * 2 + SWA * 4) + (8 << 20);
@@ -285,7 +287,11 @@ void st_front(Card& C, int il, int i) {
         if (e >= 0) {
             float *er = (float*) P.scr, *ers = er + (size_t) HS * EW, *ekv = ers + HS;
             __half* erh = (__half*) (ekv + (size_t) HS * (HC + 1) * N);
+#ifdef HY41_GGUF
+            iq::engram_rows<<<dim3(n, ECOL), EDIM, 0, C.s>>>(hraw + ((size_t) e * P.TC + o.a) * ECOL * 56, l.ern, er);
+#else
             k_engram_raw<<<dim3(n, ECOL), EDIM, 0, C.s>>>(hraw + ((size_t) e * P.TC + o.a) * ECOL * 56, l.ern, er);
+#endif
             half_rows(C, er, EW, EW, n, erh, EW, ers);
             const int most = std::max(1, std::min(HS, egn));
             for (int t = 0; t < n; t += most) {
@@ -794,9 +800,11 @@ void chunk_run(Card& C) {
     const int ns = (int) sl.size(), T = cT, p0 = cp0;
     const bool ref = !a.ref.empty();
     CK(cudaStreamSynchronize(C.s)), CK(cudaStreamSynchronize(C.cp));
+#ifndef HY41_GGUF
     C.pass(std::min(T, 1024));
     P.q.clear(), P.qc = P.qd = 0, P.qfirst.assign(NL, -1);
     if (lim > 1) leave_ahead(C, 1);
+#endif
     for (int i = 0; i < ns; ++i) if (const Span o = own(C.c, i); o.n()) k_start_pf<<<dim3(N / 256, o.n()), 256, 0, C.s>>>(hembp + (size_t) o.a * N, P.R + (size_t) o.r * DR);
     double tp = now_s();
     auto mark = [&](int k) { if (!profile) return; CK(cudaStreamSynchronize(C.s)); for (int j = 1; j < MAXST; ++j) CK(cudaStreamSynchronize(P.st[j])); CK(cudaStreamSynchronize(P.px)); bar.wait(); if (!C.c) prof[k] += now_s() - tp; tp = now_s(); };
@@ -859,7 +867,11 @@ void chunk_run(Card& C) {
         for (int i = i0; i < ns; ++i) { const Lane k(*this, C, i); st_shared(C, il, i, early ? 2 : 3); }
         meet(C);
         mark(4);
+#ifdef HY41_GGUF
+        if (il) iq_chunk(C, il, sl[i0].a);
+#else
         if (il) st_experts(C, il, sl[i0].a);
+#endif
         meet(C);
         mark(5);
         if (il && whole) {

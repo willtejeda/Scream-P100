@@ -88,6 +88,9 @@ public:
     // the files' pages leave the RAM; whoever reads a tensor later gets it from the disk again
     void forget() const { for (const Map& m : maps_) madvise((void*) m.p, m.n, MADV_DONTNEED), posix_fadvise(m.fd, 0, 0, POSIX_FADV_DONTNEED); }
     std::string dir;
+#ifdef HY41_GGUF
+    StModel() = default; // No safetensors mapping in the GGUF test runner.
+#endif
     explicit StModel(const std::string& d) : dir(d) {
         std::ifstream f(d + "/model.safetensors.index.json");
         if (!f) throw std::runtime_error("no model.safetensors.index.json in " + d);
