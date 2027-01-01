@@ -1754,6 +1754,11 @@ struct Engine {
         k_start<<<dim3(N / 256, T), 256, 0, C.s>>>(hemb, C.R, hpos, C.pos, C.rope, 1e4f, 1e7f);
         bool in = false;   // the streams are read for the layer already
         grab_init(C);
+        bool guess_input = guesses || warm;
+#ifdef HY41_GGUF
+        const bool predict = !C.c && T == 1 && iq_guess;
+        guess_input |= predict;
+#endif
         for (int il = 0; il < lim; ++il) {
             Layer& l = C.L[il];
             const int e = ple_index(il);
@@ -1764,8 +1769,14 @@ struct Engine {
                 mv(C, b, T, true);
                 k_engram_apply<<<T, 1024, 0, C.s>>>(C.R, C.ekv, l.eg, C.pos, 0); lap(C, 0);
             }
-            if (!in) streams_in(C, l.hca, l.an, T, guesses || warm ? l.fn : nullptr); lap(C, 1);
+            if (!in) streams_in(C, l.hca, l.an, T, guess_input ? l.fn : nullptr); lap(C, 1);
+#ifdef HY41_GGUF
+            if (predict && il) iq_predict(C, il);
+#endif
             attention(C, il, T, p0);
+#ifdef HY41_GGUF
+            if (predict && il) iq_prefetch(C, il);
+#endif
             const bool tn = turned(C, il, T);
             if (tn) turn_in(C, il, T, ref ? C.part2 : nullptr);
             else join_in(C, nullptr, l.ao, T, ref ? C.part2 : nullptr, l.hcf, l.fn, l.hcf, nullptr), lap(C, 19);
@@ -1775,7 +1786,7 @@ struct Engine {
             if (tn) experts_here(C, il, T, nullptr), late_here(C, il, T), end_in(C, il, T);
             else feed_forward(C, il, T);
             if (tn);
-            else if (in) join_in(C, il ? C.shp : nullptr, l.fo, T, nullptr, C.L[il + 1].hca, C.L[il + 1].an, C.L[il + 1].hcf, guesses || warm ? C.L[il + 1].fn : nullptr);
+            else if (in) join_in(C, il ? C.shp : nullptr, l.fo, T, nullptr, C.L[il + 1].hca, C.L[il + 1].an, C.L[il + 1].hcf, guess_input ? C.L[il + 1].fn : nullptr);
             else join(C, il ? C.shp : nullptr, l.fo, T, nullptr);
             lap(C, 19);
             if (ref && C.c == 0) grab(C, C.R, (size_t) T * DR, out_l[il]);
@@ -1947,6 +1958,9 @@ struct Engine {
             }
         });
         in_window = false;
+#ifdef HY41_GGUF
+        if (iq_times && T == 1) iq_elapsed();
+#endif
         if (laps == 2) tl_read();
         if (ab.v && ab.i++ % 8 && ab.i > 64) ab.t[abk].push_back((float) ((now_s() - ab0) * 1e3));   // (the first behind a change is left out)
         dlist = (p0 + T - 1) / KPOOL > TOPPOOL, wrote = now_s();
@@ -1955,10 +1969,10 @@ struct Engine {
 };
 }   // namespace hy41
 using namespace hy41;
+#include "hy41_serve.cuh"
 #ifdef HY41_GGUF
 #include "hy41_iq_main.inc"
 #else
-#include "hy41_serve.cuh"
 
 static Engine* g_e = nullptr;
 static std::vector<int> tokens(const std::string& f) {   // int32: a count, then the ids

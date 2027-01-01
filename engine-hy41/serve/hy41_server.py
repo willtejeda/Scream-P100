@@ -55,17 +55,31 @@ ap.add_argument("--port", type=int, required=True)
 ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--alias", default="hy4.1-flash", help="the model's name for clients (default: hy4.1-flash)")
 ap.add_argument("--model", required=True)
+ap.add_argument("--gguf", help="main text GGUF; --model then names the tokenizer directory")
+ap.add_argument("--engram", help="Engram GGUF for --gguf")
+ap.add_argument("--draft", help="optional DFly GGUF for --gguf")
+ap.add_argument("--chat-template", help="override the tokenizer directory's chat_template.jinja")
 ap.add_argument("-c", "--ctx", type=ctx_arg, default=65536, help="64k (default), 128k, .. or a count of positions")
 ap.add_argument("--engine", required=True, help="engine-hy41's hy41")
 ap.add_argument("--no-webui", action="store_true")
 ap.add_argument("--image-max-tokens", type=int, default=4160, help="a picture's most rows (a larger one is scaled down); 4160 is the model's own limit")
 A, _unknown = ap.parse_known_args()
+if A.gguf:
+    if not A.engram or not A.chat_template:
+        ap.error("--gguf needs --engram and --chat-template")
+    if A.ctx % 2048 or A.ctx > 65536:
+        ap.error("GGUF context must be a multiple of 2048 up to 64k")
+    for path in (A.gguf, A.engram, A.draft):
+        if path and not os.path.isfile(path):
+            ap.error(f"not a file: {path}")
 
 import jinja2  # noqa: E402
 import jinja2.sandbox  # noqa: E402
 import tokenizers  # noqa: E402
 
 NO_THINK = {"none", "off", "false", "no_think", "no-think", "0"}
+if A.gguf:
+    NO_THINK.add("minimal")
 EFFORT_DEFAULT = os.environ.get("HY41_EFFORT", "high")
 TEMP_DEFAULT = float(os.environ.get("HY41_TEMP", "0.9"))
 TOP_P_DEFAULT = float(os.environ.get("HY41_TOP_P", "1.0"))
@@ -78,12 +92,14 @@ QUEUE_SECONDS = 3600
 ENGINE_SPARE = 8
 
 
-with open(os.path.join(A.model, "chat_template.jinja"), encoding="utf-8") as _f:
+with open(A.chat_template or os.path.join(A.model, "chat_template.jinja"), encoding="utf-8") as _f:
     TEMPLATE = _f.read()
 TK = tokenizers.Tokenizer.from_file(os.path.join(A.model, "tokenizer.json"))
 _added = TK.get_added_tokens_decoder()
 _named = {t.content.split(":")[0].rstrip(">").rstrip("\uff5c"): i for i, t in _added.items()}   # "<think" for <think:opensource>
 EOS = _named["<\uff5chy_end"]
+if A.gguf and EOS != 120025:
+    ap.error("the tokenizer does not match the GGUF engine's stop token")
 T_THINK, T_THINK_END = _named["<think"], _named["</think"]
 T_PIC = _named["<\uff5chy_image\u2581pad"]   # a picture's place: the template writes one, the prompt holds as many as it has rows
 T_CALLS, T_CALLS_END, T_CALL, T_CALL_END = _named["<tool_calls"], _named["</tool_calls"], _named["<tool_call"], _named["</tool_call"]
@@ -151,6 +167,8 @@ def _text(c, pics=None):
         if not isinstance(p, dict):
             out.append(str(p))
         elif p.get("type") in PICTURE:
+            if A.gguf:
+                raise ValueError("Hy4.1 GGUF is text-only; pictures are not supported")
             if pics is None:
                 raise ValueError("pictures are taken in user messages only")
             pics.append(picture_bytes(p))
@@ -232,15 +250,21 @@ LOCK = threading.Lock()
 
 class Engine:
     def __init__(self):
-        if not os.environ.get("HY41_ENGRAM"):
+        if A.gguf:
+            os.environ["HY41_ENGRAM"] = A.engram
+        elif not os.environ.get("HY41_ENGRAM"):
             g = [f for f in sorted(os.listdir(A.model)) if f.endswith(".gguf")]
             if len(g) != 1:
                 sys.exit(f"hy41_server: HY41_ENGRAM names no Engram table, and {A.model} holds {len(g)} .gguf files, not one")
             os.environ["HY41_ENGRAM"] = os.path.join(A.model, g[0])
-        cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx), "--vision"]
+        cmd = [A.engine, "--serve", "--native", A.gguf or A.model, "--max-context", str(A.ctx)]
+        if not A.gguf:
+            cmd.append("--vision")
+        elif A.draft and SPEC > 0:
+            cmd += ["--mtp", A.draft]
         if LOOKUP > 0:
             cmd += ["--lookup", str(LOOKUP)]
-        if SPEC > 0:
+        if SPEC > 0 and (not A.gguf or A.draft):
             cmd += ["--spec", str(SPEC)]
         print("hy41_server: starting " + " ".join(cmd), file=sys.stderr, flush=True)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=_pdeath)
@@ -590,7 +614,7 @@ class H(BaseHTTPRequestHandler):
 
     def _gone(self, streaming):
         poller = select.poll()
-        poller.register(self.connection, 0 if streaming else select.POLLIN)
+        poller.register(self.connection, select.POLLIN if A.gguf or not streaming else 0)
         for _, events in poller.poll(0):
             if events & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
                 return True
@@ -612,7 +636,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/props":
             return self._send(200, {"default_generation_settings": {"n_ctx": A.ctx, "params": {"temperature": TEMP_DEFAULT}},
                                     "total_slots": 1, "model_path": A.model, "model_alias": A.alias, "chat_template": TEMPLATE,
-                                    "build_info": "hy41", "modalities": {"vision": True, "audio": False}})
+                                    "build_info": "hy41", "modalities": {"vision": not A.gguf, "audio": False}})
         if path == "/slots":
             st = STATE
             reading = st["busy"] and not st["n_decoded"]
@@ -645,6 +669,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"tokens": ids_of(body.get("content") or "")})
             if path == "/apply-template":
                 return self._send(200, {"prompt": render(body.get("messages") or [], body.get("tools"), effort_of(body), [])})
+        except ValueError as ex:
+            return self._send(400, {"error": {"message": str(ex)}})
         except Exception as ex:
             return self._send(500, {"error": {"message": str(ex)}})
         if path in ("/v1/chat/completions", "/chat/completions"):
@@ -718,6 +744,9 @@ class H(BaseHTTPRequestHandler):
                             raise
                     continue
                 if line.startswith("T "):
+                    if A.gguf and not stopped and self._gone(False):
+                        ENGINE.send("STOP")
+                        stopped = True
                     tok = int(line[2:])
                     out.append(tok)
                     STATE["n_decoded"] = len(out)
@@ -822,7 +851,7 @@ def _stop(*_):
     try:
         if ENGINE:   # gone only when the cards and 77 GB of page-locked RAM are free: whoever stopped us may start the next model at once
             ENGINE.p.terminate()
-            ENGINE.p.wait(65)
+            ENGINE.p.wait(None if A.gguf else 65)
         if PICS:
             PICS.end()
     finally:
@@ -832,7 +861,8 @@ def _stop(*_):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    PICS = Pictures()
+    if not A.gguf:
+        PICS = Pictures()
     ENGINE = Engine()
     srv = Server((A.host, A.port), H)
     srv.daemon_threads = True

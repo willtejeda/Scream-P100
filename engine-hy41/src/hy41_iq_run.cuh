@@ -5,7 +5,17 @@
 #include "hy41_iq_plan.hpp"
 
 namespace hy41::iq {
-constexpr int MaxChunk = 2048, Stage = 32;
+constexpr int MaxChunk = 4096, Stage = 32;
+// Optional diagnostic, only card 0 in one-token windows. Read after both heads finish.
+struct Transfer {
+    cudaEvent_t before, after, wait, resume;
+};
+struct Profile {
+    Transfer transfers[NL][TK];
+    int used[NL]{};
+    double dma = 0, wait = 0;
+    int windows = 0;
+};
 struct Placement {
     uint8_t* base = nullptr;
     uint8_t* host = nullptr;

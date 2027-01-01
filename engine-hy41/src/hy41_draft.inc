@@ -5,6 +5,9 @@ struct Dr {
     DLayer L[DL];
     Mat eh, head, ld;
     Q4 lg, lu, lo;
+#ifdef HY41_GGUF
+    Mat corr_gate, corr_up, corr_out;
+#endif
     float *en, *hn, *gates, *fn, *lhn, *len, *cw, *cat, *x, *lgt, *low;
     float scale[DK], cb = 0;
     int* tok;                        // the token before the slot in work
@@ -112,10 +115,19 @@ void draft_run(Card& C) {   // dT drafts behind the token *danchor at position d
         const float* h = C.xn + (size_t) s * N;
         float *hs = D.low, *low = hs + LCF;
         k_d_cat<<<2, 1024, 0, C.s>>>(h, D.lhn, pemb, s ? D.tok : danchor, D.len, 0, D.cat);
+#ifdef HY41_GGUF
+        b.add(D.corr_gate, D.cat, 2 * N, C.gu, LCF), b.add(D.corr_up, D.cat, 2 * N, C.gu + LCF, LCF), mv(C, b, 1);
+        k_swiglu<<<LCF / 256, 256, 0, C.s>>>(C.gu, C.gu + LCF, hs, LCF);
+#else
         k_d_gu<<<LCF / 16, 256, 0, C.s>>>(D.lg.w, D.lg.s, D.lu.w, D.lu.s, D.cat, hs);
+#endif
         b.add(D.ld, hs, LCF, low, LCR), mv(C, b, 1);
         k_d_low<<<1, 1024, 0, C.s>>>(low, D.scale[s], h, D.cw, D.cb, D.conf + s);
+#ifdef HY41_GGUF
+        b.add(D.corr_out, low, LCR, D.lgt + (size_t) s * NVC, NVC, 1), mv(C, b, 1);
+#else
         k_d_out<<<(NVC + 255) / 256, 256, 0, C.s>>>(D.lo.w, D.lo.s, low, NVC, D.lgt + (size_t) s * NVC);
+#endif
         ++C.xk;
         k_d_pick<<<1, 1024, 0, C.s>>>(D.lgt + (size_t) s * NVC, C.X, C.xk, C.c, D.tok, D.out + s);
     }

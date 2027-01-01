@@ -5,13 +5,18 @@ TOKENS.bin: int32, their count and then the tokens. Writes tokens.bin, attn_out-
 ([T][vocabulary]) into OUT_DIR; `hy41 --model WEIGHTS_DIR --engram ENGRAM.gguf --tokens OUT_DIR/tokens.bin --ref OUT_DIR` compares with them. 200 tokens take
 some minutes and little RAM (the weights are mapped). The layers' math agreed with llama.cpp's to 1e-7 on the older Hy4 flash, which has the same ones.
 PICTURES.sve: the pictures' rows, as hy41_vit_ref.py or the engine's VIS command writes them; their places are the runs of token 120120 in TOKENS.bin.
-Needs numpy and gguf (threadpoolctl if there). THREADS: how many experts at once (14)"""
+Needs numpy and gguf (threadpoolctl if there). THREADS: how many experts at once (14)
+  hy41_ref.py MAIN.gguf ENGRAM.gguf --judge DIR
+Scores rows 256:511 of DIR/chunk{0,1,2}.bin to DIR/exact-{0,1,2}.f32. Build the CPU unpacker with
+make -f bench/gguf.mk reference. Limit BLAS threads at launch; this mode has no expert thread pool."""
 import json, os, re, struct, sys, time
 import numpy as np, contextlib
 from concurrent.futures import ThreadPoolExecutor
 try: import threadpoolctl as tpc
 except ImportError: tpc = None
-M, EG, TOK, NLAY, OUT = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+M, EG, TOK = sys.argv[1:4]
+judge = TOK == '--judge'
+NLAY, OUT = (42, sys.argv[4]) if judge else (int(sys.argv[4]), sys.argv[5])
 N, HC, EPS, EE = 3072, 4, 1e-5, 1.1920929e-07
 SPARSE = {0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41}
 PLE = [1, 11, 21, 31]
@@ -36,7 +41,12 @@ class St:
         e = (d >> 3) & 15; m = (d & 7).astype(np.float32); v = np.where(e > 0, (1 + m / 8) * np.exp2(e.astype(np.float32) - 7), m / 8 * 2.0 ** -6)
         v = np.where(d & 128, -v, v).astype(np.float32).reshape(sh)
         sc = s(k + '_scale'); return v * np.repeat(np.repeat(sc, 128, 0), 128, 1)
-W = St(M); SUM = float(os.environ.get('SUM', '0')); RNG = np.random.default_rng(1)
+if judge:
+    from gguf_weights import GG
+    W = GG(M)
+else:
+    W = St(M)
+SUM = float(os.environ.get('SUM', '0')); RNG = np.random.default_rng(1)
 def i4(k, e):
     q = W(k + '_packed', e, e + 1)[0]; sc = W(k + '_scale', e, e + 1)[0]
     b = q.view(np.uint8); n = np.empty((b.shape[0], b.shape[1] * 2), np.float32); n[:, 0::2] = (b & 15); n[:, 1::2] = b >> 4
@@ -57,7 +67,7 @@ class Eng:
         s.t = next(t for t in gguf.GGUFReader(EG).tensors if t.name == 'per_layer_token_embd.weight'); d = s.t.data.reshape(-1, s.t.data.shape[-1])   # the file says 2 or 4 dimensions
         s.dq = lambda r: gguf.quants.dequantize(d[r:r + 1], s.t.tensor_type).reshape(-1)
         s.mu, s.of, s.vo = kv('EG_MUL'), kv('EG_OFF'), kv('EG_VOC')
-        s.map = W('model.layers.1.engram_layer.lookup_table').astype(np.int64)
+        s.map = W.token_map if judge else W('model.layers.1.engram_layer.lookup_table').astype(np.int64)
     def rows(s, e, tk):
         c = lambda t: int(s.map[t]) if t < len(s.map) else t
         pad = c(120002); r = np.zeros((len(tk), 16, 96), np.float32); K = (1 << 64) - 1
@@ -77,18 +87,27 @@ def engram(R, il, tk):
     r = rms(E.rows(PLE.index(il), tk), eps=EE) * np.stack([W(p + f'lookup_per_head_norms.{i}.weight') for i in range(16)]); r = r.reshape(T, -1)
     key = np.stack([r @ W(p + f'key_projs.{c}.weight').T + W(p + f'key_projs.{c}.bias') for c in range(4)], 1); val = r @ W(p + 'value_proj.weight').T + W(p + 'value_proj.bias')
     g = np.stack([W(p + f'norm_key.{c}.weight') * W(p + f'norm_query.{c}.weight') for c in range(4)])
-    dot = np.sum(rms(R, eps=EE) * rms(key, eps=EE) * g, -1) / np.sqrt(N); gate = sig(np.sign(np.where(dot == 0, 1, dot)) * np.sqrt(np.maximum(np.abs(dot), 1e-6)))
+    dot = np.sum(rms(R, eps=EE) * rms(key, eps=EE) * g, -1) / np.sqrt(N)
+    if judge: dot = dot.astype(np.float32)
+    gate = sig(np.sign(np.where(dot == 0, 1, dot)) * np.sqrt(np.maximum(np.abs(dot), 1e-6)))
     return R + (rms(val, eps=EE) * W(p + 'unified_pre_gamma'))[:, None] * (gate[:, :, None] + np.stack([W(p + f'unified_per_hc_scales.{c}') for c in range(4)]))
 def attn(x, il, pos):
     p = f'model.layers.{il}.self_attn.'; T, sp = len(x), il in SPARSE; H = 32 if sp else 64; base = 1e7 if sp else 1e4
     q = (rms(x @ W(p + 'q_a_proj.weight').T, W(p + 'q_a_layernorm.weight')) @ W(p + 'q_b_proj.weight').T).reshape(T, H, 256)
     k = x @ W(p + 'kv_a_proj_with_mqa.weight').T; c = rms(k[:, :512], W(p + 'kv_a_layernorm.weight')); kp = rope(k[:, 512:], pos, base); qp = rope(q[..., 192:], pos, base)
-    b = W(p + 'kv_b_proj.weight').reshape(H, 448, 512); kk = np.einsum('hdj,sj->hsd', b[:, :192], c); v = np.einsum('hdj,sj->hsd', b[:, 192:], c)
-    s = (np.einsum('thd,hsd->hts', q[..., :192], kk) + np.einsum('thd,sd->hts', qp, kp)) / 16
+    if judge:
+        # The GGUF stores the two projections separately with K already transposed.
+        kk = c @ W.get(il, 'attn_k_b')
+        v = c @ W.get(il, 'attn_v_b').swapaxes(1, 2)
+        s = (q[..., :192].swapaxes(0, 1) @ kk.swapaxes(1, 2) + qp.swapaxes(0, 1) @ kp.T) / 16
+    else:
+        b = W(p + 'kv_b_proj.weight').reshape(H, 448, 512); kk = np.einsum('hdj,sj->hsd', b[:, :192], c); v = np.einsum('hdj,sj->hsd', b[:, 192:], c)
+        s = (np.einsum('thd,hsd->hts', q[..., :192], kk) + np.einsum('thd,sd->hts', qp, kp)) / 16
     m = np.triu(np.ones((T, T), bool), 1)
     if not sp: m |= np.tril(np.ones((T, T), bool), -512)
     s = np.where(m, -np.inf, s); sk = W(p + 'learnable_sink_param')[:, None]; mx = np.maximum(s.max(-1), sk); e = np.exp(s - mx[..., None]); den = e.sum(-1) + np.exp(sk - mx)
-    a = np.einsum('hts,hsd->thd', e / den[..., None], v).reshape(T, -1) * sig(x @ W(p + 'linear_gate.weight').T)
+    a = ((e / den[..., None]) @ v).swapaxes(0, 1) if judge else np.einsum('hts,hsd->thd', e / den[..., None], v)
+    a = a.reshape(T, -1) * sig(x @ W(p + 'linear_gate.weight').T)
     return rms(a @ W(p + 'o_proj.weight').T, W(p + 'post_proj_norm.weight'))
 def ffn(x, il):
     p = f'model.layers.{il}.mlp.'
@@ -96,12 +115,63 @@ def ffn(x, il):
     pr = sig(x @ W(p + 'gate.weight').T); sel = np.argsort(-(pr + W(p + 'gate.e_score_correction_bias')), -1, kind='stable')[:, :16]
     w = np.take_along_axis(pr, sel, -1); w = w / np.maximum(w.sum(-1, keepdims=True), 6.103515625e-5) * 3.998; lat = x @ W(p + 'routed_expert_down_proj.weight').T; moe = np.zeros_like(lat)
     def one(e):
-        r, k = np.nonzero(sel == e); g = i4(p + 'experts.gate_up_proj', e); z = lat[r] @ g.T
-        return r, w[r, k][:, None] * ((silu(np.minimum(z[:, :1536], 10)) * np.clip(z[:, 1536:], -10, 10)) @ i4(p + 'experts.down_proj', e).T)
-    with tpc.threadpool_limits(1) if tpc else contextlib.nullcontext(), ThreadPoolExecutor(int(os.environ.get('THREADS', '14'))) as P:
-        for r, y in P.map(one, np.unique(sel)): moe[r] += y
+        r, k = np.nonzero(sel == e)
+        if judge:
+            src = lat[r]
+            g = src @ W.expert(il, 'gate', e).T
+            u = src @ W.expert(il, 'up', e).T
+            down = W.expert(il, 'down', e)
+        else:
+            z = lat[r] @ i4(p + 'experts.gate_up_proj', e).T
+            g, u = z[:, :1536], z[:, 1536:]
+            down = i4(p + 'experts.down_proj', e)
+        return r, w[r, k][:, None] * ((silu(np.minimum(g, 10)) * np.clip(u, -10, 10)) @ down.T)
+    if judge:
+        for r, y in map(one, np.unique(sel)): moe[r] += y
+    else:
+        with tpc.threadpool_limits(1) if tpc else contextlib.nullcontext(), ThreadPoolExecutor(int(os.environ.get('THREADS', '14'))) as P:
+            for r, y in P.map(one, np.unique(sel)): moe[r] += y
     sh = (silu(x @ W(p + 'shared_experts.gate_proj.weight').T) * (x @ W(p + 'shared_experts.up_proj.weight').T)) @ W(p + 'shared_experts.down_proj.weight').T
     return rms(moe @ W(p + 'routed_expert_up_proj.weight').T + sh, W(p + 'combine_output_norm.weight'))
+
+def score_chunks():
+    ids = [np.fromfile(f'{OUT}/chunk{i}.bin', '<i4') for i in range(3)]
+    if any(len(a) != 513 or a[0] != 512 or np.any((a[1:] < 0) | (a[1:] >= 120832)) for a in ids):
+        raise ValueError('expected three chunks of 512 token IDs')
+    ids = [a[1:].tolist() for a in ids]
+    pos = np.tile(np.arange(512), (3, 1))
+    R = np.repeat(np.stack([W.row('token_embd', i, i + 1)[0] for chunk in ids for i in chunk])[:, None], HC, 1)
+    for il in range(NLAY):
+        t0 = time.time()
+        p = f'model.layers.{il}.'
+        # Nothing crosses examples except the shared weights and token-wise GEMMs.
+        for j, tokens in enumerate(ids):
+            r = R[j * 512:(j + 1) * 512]
+            if il in PLE: r[:] = engram(r, il, tokens)
+            x, po = hc_pre(r, p + 'hc_attn_layer.hc_pre.')
+            r += po[..., None] * attn(rms(x, W(p + 'input_layernorm.weight')), il, pos)[:, None]
+        x, po = hc_pre(R, p + 'hc_mlp_layer.hc_pre.')
+        R += po[..., None] * ffn(rms(x, W(p + 'post_attention_layernorm.weight')), il)[:, None]
+        W.release()
+        E.t.data._mmap.madvise(mmap.MADV_DONTNEED)
+        print(f'layer {il}: {time.time() - t0:.1f}s, RMS {np.sqrt(np.mean(R**2)):.5f}', flush=True)
+    R = R.reshape(3, 512, HC, N)[:, 256:511].reshape(-1, HC, N)
+    mix = rms(R.reshape(len(R), -1)) @ W.row('output_hc_fn').T
+    x = np.einsum('tc,tcn->tn', sig(mix * W.row('output_hc_scale')[0] + W.row('output_hc_base')) + 1e-6, R)
+    x = rms(x, W.row('output_norm'))
+    logits = np.empty((len(x), 120832), np.float32)
+    for lo in range(0, 120832, 4096):
+        hi = min(lo + 4096, 120832)
+        logits[:, lo:hi] = x @ W.row('output', lo, hi).T
+    for j, a in enumerate(logits.reshape(3, 255, -1)):
+        if not np.isfinite(a).all(): raise ValueError('nonfinite logits')
+        a.astype('<f4', copy=False).tofile(f'{OUT}/exact-{j}.f32')
+
+if judge:
+    import mmap
+    score_chunks()
+    sys.exit()
+
 tk = np.fromfile(TOK, np.int32); tk = tk[1:1 + tk[0]]; tk = tk[:int(sys.argv[6])] if len(sys.argv) > 6 and int(sys.argv[6]) else tk; T = len(tk); os.makedirs(OUT, exist_ok=True)
 pos, pic, rows, at = np.zeros((3, T), np.int64), tk == 120120, [], 0
 if len(sys.argv) > 7:

@@ -59,7 +59,7 @@ template<int Q> __device__ __forceinline__ float warp_dot(const uint8_t* w, cons
 
 template<int Q, bool GU> __global__ void window(const Tile* tiles, Work a) {
     const Tile t = tiles[blockIdx.y];
-    const int r = blockIdx.x * 4 + threadIdx.x / 32;
+    const int r = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     const uint8_t* w = t.base + (GU ? 0 : a.down_offset) + r * row_bytes<Q>;
     for (int p = t.first; p < t.first + t.n; ++p) {
         const int pick = a.picks[p], tok = pick / TK;
@@ -125,14 +125,14 @@ template<int Q, bool GU> __global__ void __launch_bounds__(Batch, 4) chunk(const
     }
 }
 
-inline void products(const Tile* tiles, int n, Work a, int gate, int down, bool small, cudaStream_t s) {
+inline void products(const Tile* tiles, int n, Work a, int gate, int down, bool small, cudaStream_t s, int warps = 4) {
     if (!n) return;
     dispatch(gate, [&](auto q) {
-        if (small) window<q, true><<<dim3(FE / 4, n), 128, 0, s>>>(tiles, a);
+        if (small) window<q, true><<<dim3(FE / warps, n), 32 * warps, 0, s>>>(tiles, a);
         else chunk<q, true><<<dim3(FE / 32, n), Batch, 0, s>>>(tiles, a);
     });
     dispatch(down, [&](auto q) {
-        if (small) window<q, false><<<dim3(LAT / 4, n), 128, 0, s>>>(tiles, a);
+        if (small) window<q, false><<<dim3(LAT / warps, n), 32 * warps, 0, s>>>(tiles, a);
         else chunk<q, false><<<dim3(LAT / 64, n), Batch, 0, s>>>(tiles, a);
     });
 }

@@ -7,7 +7,9 @@
 #include "q4e_serve.hpp"
 #include "hy41_top.cuh"
 #include "hy41_park.cuh"
+#ifndef HY41_GGUF
 #include "hy41_vit.cuh"
+#endif
 #include <fstream>
 
 namespace hy41 {
@@ -22,8 +24,15 @@ struct Drafts {
     static constexpr int PB = 10;
     double c[TW + 1], shape[TW + 1], pace = 1, cd = 7;
     double usual(int k) const {   // ms, two P100 at 125 W and two Xeon Bronze 3106. Windows of more than FT tokens take the older launches: a step of 20 ms
+#ifdef HY41_GGUF
+        // 56.2 ms for one, of which ~19 ms streams 247 MB on card 0.
+        // Start with ~1/3 overlap of successive miss sets. settle() learns actual window times.
+        k = std::max(k, 1);
+        return 37 + 9 * (k - 1) + 19 * (1 - std::pow(0.67, k)) / 0.33;
+#else
         static constexpr double now[8] = {23, 31, 40, 47, 67, 76, 86, 95};
         return E.fresh && !HY41_P5000 ? now[std::min(std::max(k, 1), 8) - 1] : 25 + 9.0 * (k - 1);
+#endif
     }
     int widest() const {   // the longest window worth taking even when every draft stands: longer blocks are not asked for (0.4 ms a draft), and a length that is only as good is left alone
         int w = 1;
@@ -125,6 +134,7 @@ private:
     }
 };
 
+#ifndef HY41_GGUF
 struct Eyes {   // the picture encoder on the cards
     Engine& E;
     std::unique_ptr<vit::Vit> vis;
@@ -186,6 +196,7 @@ struct Eyes {   // the picture encoder on the cards
         return b;
     }
 };
+#endif
 struct Serve : q4e::ServeEngine {
     static constexpr int SELF = RING - SWA - 2 * TW;   // positions back that a ring still has all rows for
     Engine& E;
@@ -360,11 +371,13 @@ struct Serve : q4e::ServeEngine {
         return kept;
     }
     // ---- pictures (hy41_vit.cuh)
+#ifndef HY41_GGUF
     int image_pad() const override { return PIC_ID; }
     int image_width() const override { return N; }
     void set_images(const std::vector<q4e::Image>& images) override { E.set_images(images); }
     Eyes eyes{E};
     std::string own_command(const std::string& line) override { return eyes.command(line); }
+#endif
     int vocab() const override { return NV; }
     int max_context() const override { return E.a.ctx; }
     std::vector<int> eos;
@@ -450,8 +463,10 @@ struct Serve : q4e::ServeEngine {
         win_n = 0;
         dp.print(), stats(), dp.start();
         if ((int) toks.size() + n > E.a.ctx) throw std::runtime_error("the prompt is longer than the context");
+#ifndef HY41_GGUF
         E.kv_fit((int) toks.size() + n);
         const ReadPower::Hold more(n);   // HY41_READ_POWER: the higher limit while a long read runs
+#endif
         int next = -1;
         bool big = false;
         for (int i = 0; i < n;) {
@@ -471,20 +486,33 @@ struct Serve : q4e::ServeEngine {
                 T = std::min(left, 64);
                 windows(ids + i, T), next = nx_[last_row], i += T;
             }
-            if (!chunk_done(i)) { E.give_back(true); return -1; }
+            if (!chunk_done(i)) {
+#ifndef HY41_GGUF
+                E.give_back(true);
+#endif
+                return -1;
+            }
         }
         snapshot(), pend = (int) toks.size();
         if (env_i("HY41_CHECK_SNAPS", 0)) check_snaps();
+#ifdef HY41_GGUF
+        E.iq_stats("read");
+#else
         if (E.lent) E.give_back(true);   // the experts of this text into VRAM
         else if (big && E.lim > 1) E.crew([&](int i) { if (i < 2) E.settle(E.K[i]); });
         h0 = E.K[0].hits, m0 = E.K[0].miss;
+#endif
         return next;
     }
     long h0 = 0, m0 = 0;
     void stats() {
+#ifdef HY41_GGUF
+        E.iq_stats("previous windows");
+#else
         if (!dp.rounds) return;
         const long h = E.K[0].hits - h0, m = E.K[0].miss - m0;
         std::fprintf(stderr, "hy41 serve: experts: %.1f %% of the picks in VRAM\n", 100.0 * h / std::max(1l, h + m));
+#endif
     }
     void verify(const int* w, int n, int* next) override {
         if (n < 1 || n > wmax) throw std::runtime_error("hy41: a window of " + std::to_string(n) + " tokens");

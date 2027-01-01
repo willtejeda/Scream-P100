@@ -28,6 +28,45 @@ struct Weights {
         return {&t, rows * heads, cols};
     }
 };
+// DFly v2.1 shares the target's token embedding, output projection and five sparse KV planes.
+struct Draft {
+    struct Layer {
+        View an, pn, fn, qa, qn, kva, cn, sink, qb, gate, o, kb, vb, up, fg, down;
+    } layer[5];
+    View eh, en, hn, gates[3], norm, lhn, len, lg, lu, ld, out, scale, confidence, bias;
+    Draft(const GgufMin& file, int c) {
+        const std::string p = "hy_v4_next_dfly.";
+        const std::vector<int64_t> planes{25, 29, 33, 37, 41};
+        if (file.i(p + "schema_version") != 2 || file.i(p + "block_size") != TW || file.i(p + "block_count") != 5 ||
+            file.i(p + "logit_correction_rank") != 128 || file.s(p + "mtp_fusion") != "fuse012" ||
+            file.s(p + "rope_layout") != "norm_adjacent" || file.ia(p + "target_kv_layers") != planes ||
+            file.ia(p + "target_index_layers") != planes) throw std::runtime_error("hy41: incompatible DFly GGUF");
+        auto rows = [c](View v) { return v.rows_at(c * (v.rows / NC), v.rows / NC); };
+        auto cols = [c](View v) { return v.cols_at(c * (v.cols / NC), v.cols / NC); };
+        for (int i = 0; i < 5; ++i) {
+            const Weights w{file, "blk." + std::to_string(i) + "."};
+            auto& l = layer[i];
+            l.an = w("attn_norm", N), l.pn = w("post_attention_norm", N), l.fn = w("ffn_norm", N);
+            l.qa = w("attn_q_a", N, QLR), l.qn = w("attn_q_a_norm", QLR);
+            l.kva = w("attn_kv_a_mqa", N, KROW), l.cn = w("attn_kv_a_norm", KVL);
+            l.sink = cols(w("attn_sinks", 32));
+            l.qb = rows(w("attn_q_b", QLR, 32 * HD)), l.gate = rows(w("attn_gate", N, 32 * HD));
+            l.o = cols(w("attn_output", 32 * HD, N));
+            l.kb = rows(w("attn_k_b", NOPE, KVL, 32)), l.vb = rows(w("attn_v_b", KVL, HD, 32));
+            l.up = rows(w("ffn_up", N, 9216)), l.fg = rows(w("ffn_gate", N, 9216)), l.down = cols(w("ffn_down", 9216, N));
+        }
+        const Weights w{file, ""};
+        eh = w("dfly_fusion_eh", 2 * N, N), en = w("dfly_fusion_enorm", N), hn = w("dfly_fusion_hnorm", N);
+        gates[0] = w("dfly_fusion_gate", N), gates[1] = w("dfly_fusion_gate1", N), gates[2] = w("dfly_fusion_gate2", N);
+        norm = w("output_norm", N), lhn = w("dfly_correction_hnorm", N), len = w("dfly_correction_enorm", N);
+        lg = w("dfly_correction_gate", 2 * N, N), lu = w("dfly_correction_up", 2 * N, N);
+        ld = w("dfly_correction_down", N, 128), out = rows(w("dfly_correction_out", 128, NV));
+        scale = w("dfly_correction_scale", TW - 1), confidence = w("dfly_confidence", N + 128);
+        const auto& b = file.t("dfly_confidence.bias");
+        if (b.type != G_F32 || b.nbytes != 4) throw std::runtime_error("hy41: DFly confidence bias");
+        bias = {&b, 1, 1};
+    }
+};
 struct Mix {
     View fn, scale, base;
     Mix(const Weights& w, const std::string& p, int n)

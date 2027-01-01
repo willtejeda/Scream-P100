@@ -75,7 +75,9 @@ static double verify(const Model& model, int layer, const std::vector<Tile>& til
 }
 
 int main(int argc, char** argv) try {
-    if (argc != 8) throw std::runtime_error("usage: mb_iq MAIN.gguf ENGRAM.gguf GPU LAYER(0=all) PICKS_PER_EXPERT(1..2048) EXPERTS(1..16) REPS");
+    if (argc != 8 && argc != 9) throw std::runtime_error("usage: mb_iq MAIN.gguf ENGRAM.gguf GPU LAYER(0=all) PICKS_PER_EXPERT(1..2048) EXPERTS(1..16) REPS [WARPS]");
+    const int warps = argc == 9 ? std::stoi(argv[8]) : 4;
+    if (warps != 2 && warps != 4 && warps != 8) throw std::runtime_error("expected 2, 4 or 8 warps");
     const int device = std::stoi(argv[3]), layer = std::stoi(argv[4]), tokens = std::stoi(argv[5]);
     const int count = std::stoi(argv[6]), reps = std::stoi(argv[7]);
     if (layer < 0 || layer >= NL || tokens < 1 || tokens > 2048 || count < 1 || count > TK || reps < 1)
@@ -138,7 +140,7 @@ int main(int argc, char** argv) try {
         });
         CK(cudaMemset(dy.p, 0xff, tokens * TK * LAT * sizeof(float)));
         CK(cudaMemset(dh.p, 0xff, np * FE * sizeof(__half)));
-        const double ms = timed(reps, [&] { products(dt.p, int(tiles.size()), a, e.gate.type, e.down.type, small, nullptr); });
+        const double ms = timed(reps, [&] { products(dt.p, int(tiles.size()), a, e.gate.type, e.down.type, small, nullptr, warps); });
         const double err = verify(model, l, tiles, picks, x, xs, weights, a, tokens);
         std::printf("layer=%d gate=%u down=%u bytes=%zu H2D_ms=%.4f math_ms=%.4f rel_RMS=%.6g\n",
                     l, e.gate.type, e.down.type, count * size, h2d, ms, err);
