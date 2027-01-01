@@ -31,6 +31,10 @@ GTypeInfo gtype_info(uint32_t t) {
         case G_Q6_K: return {256, 210};
         case G_IQ4_NL: return {32, 18};
         case G_IQ3_XXS: return {256, 98};
+        case G_IQ2_XXS: return {256, 66};
+        case G_IQ2_XS: return {256, 74};
+        case G_IQ2_S: return {256, 82};
+        case G_Q1_0: return {128, 18};
         case G_NVFP4: return {64, 36};
         case G_MXFP4: return {32, 17};   // Mistral 5 Nano experts (18 Dec 2026)
     }
@@ -175,12 +179,14 @@ void GgufMin::load(const std::string& path, bool meta, bool extra) {
         GTensor x;
         x.name = r.str();
         x.n_dims = (int) r.get<uint32_t>();
+        if (x.n_dims < 1 || x.n_dims > 4) throw std::runtime_error("gguf_min: invalid rank for " + x.name);
         for (int d = 0; d < x.n_dims; ++d) x.ne[d] = (int64_t) r.get<uint64_t>();
         x.type = r.get<uint32_t>();
         offs.push_back(r.get<uint64_t>());
         ts.push_back(std::move(x));
     }
     const size_t hdr = (size_t) (r.p - base);
+    if (!alignment || alignment > m.size) throw std::runtime_error("gguf_min: invalid alignment");
     const size_t data0 = (hdr + alignment - 1) / alignment * alignment;
     // Q4E_MTP_BLOB=file (7 Dec): the MTP layer's bytes (blk.40.*, one run of the first shard, [lo, hi): up to the next tensor or the
     // file's end) read from that file instead, as graft_mtp.py of unsloth/Qwen4-35B-A3B-GGUF patches them in place: the same header
@@ -217,10 +223,18 @@ void GgufMin::load(const std::string& path, bool meta, bool extra) {
     for (size_t k = 0; k < ts.size(); ++k) {
         GTensor& x = ts[k];
         const GTypeInfo ti = gtype_info(x.type);
-        const int64_t n = x.ne[0] * x.ne[1] * x.ne[2] * x.ne[3];
-        x.nbytes = (size_t) (n / ti.block) * ti.bytes;
+        if (x.ne[0] % ti.block || data0 > m.size || offs[k] > m.size - data0)
+            throw std::runtime_error("gguf_min: invalid row or offset for " + x.name);
+        size_t bytes = ti.bytes;
+        const size_t available = m.size - data0 - offs[k];
+        for (int d = 0; d < x.n_dims; ++d) {
+            const int64_t count = d ? x.ne[d] : x.ne[0] / ti.block;
+            if (count <= 0 || (size_t) count > available / bytes)
+                throw std::runtime_error("gguf_min: tensor " + x.name + " runs past " + path);
+            bytes *= count;
+        }
+        x.nbytes = bytes;
         x.data = base + data0 + offs[k];
-        if (data0 + offs[k] + x.nbytes > m.size) throw std::runtime_error("gguf_min: tensor " + x.name + " runs past " + path);
         if (blob && x.name.rfind("blk.40.", 0) == 0) {
             if (data0 + offs[k] + x.nbytes > hi) throw std::runtime_error("gguf_min: tensor " + x.name + " runs past the MTP run");
             x.data = blob + (data0 + offs[k] - lo);
