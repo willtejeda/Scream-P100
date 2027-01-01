@@ -1381,7 +1381,7 @@ struct MgServe : q4e::ServeEngine {
             }
             toks.insert(toks.end(), ids + i, ids + i + T);
             i += T;
-            if (i == start) pk.take(snaps, pos + T, hi);
+            if (i == start) pk.take(snaps, pos + T, hi), pk.start_to_disk(toks, snaps);
             if (!chunk_done(i)) return -1;
         }
         nprompt = (int) toks.size();

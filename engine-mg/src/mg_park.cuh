@@ -412,8 +412,8 @@ struct Parker {
     }
     // a conversation to a file: its first n tokens, the global K/V from RAM (ram: a parked Conv's blocks) or from the cards (ram null);
     // its snapshots are in RAM either way
-    bool to_disk(const std::vector<int>& toks, int n, std::vector<Snap>& snaps, Conv* ram) {
-        if (dir.empty() || n < disk_min || snaps.empty() || n > (int) toks.size()) return false;
+    bool to_disk(const std::vector<int>& toks, int n, std::vector<Snap>& snaps, Conv* ram, int min_n = 0) {   // min_n: in place of disk_min
+        if (dir.empty() || n < (min_n ? min_n : disk_min) || snaps.empty() || n > (int) toks.size()) return false;
         for (auto& d : disk)   // the same conversation is on disk already (it came from there and has not grown)
             if (d.toks.size() == (size_t) n && std::equal(d.toks.begin(), d.toks.end(), toks.begin())) {
                 d.used = wall();
@@ -476,6 +476,17 @@ struct Parker {
         std::fprintf(stderr, "mg serve: a conversation of %d tokens parked on disk in %.1f s (%.2f GiB; %zu on disk, %.1f GiB)\n", n, now_s() - t0,
                      bytes / 1073741824.0, disk.size(), disk_held() / 1073741824.0);
         return true;
+    }
+    // MG_PARK_START=N: a first message of N tokens or longer, just read, its snapshot the last one taken, goes to disk at once (MG_PARK_DIR), so a
+    // restarted engine goes on from the end of the instructions as a running one does. MG_PARK_DISK_MIN does not apply to it: above MG_CTX it keeps
+    // whole conversations off the disk and leaves only the instructions there
+    int start_min = env("MG_PARK_START") ? std::max(0, std::atoi(env("MG_PARK_START"))) : 0;
+    void start_to_disk(const std::vector<int>& toks, std::vector<Snap>& snaps) {
+        if (start_min <= 0 || snaps.empty() || snaps.back().pos != (int) toks.size() || snaps.back().pos < start_min) return;
+        std::vector<Snap> one;
+        one.push_back(std::move(snaps.back()));
+        to_disk(toks, one[0].pos, one, nullptr, start_min);
+        snaps.back() = std::move(one[0]);
     }
     // file i's conversation onto the cards: toks, snaps and hi become its. false: the file did not check out and is gone; what the
     // cards hold is then undefined (the caller starts from an empty conversation)

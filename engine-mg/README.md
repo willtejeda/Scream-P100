@@ -499,6 +499,7 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_PARK_DIR` | off | a folder: conversations RAM cannot hold are parked on disk there and outlive restarts (`mg_park.cuh`) |
 | `MG_PARK_DISK_GIB` | 64 | the most the disk tier's files take; the longest unused go first |
 | `MG_PARK_DISK_MIN` | 8192 | shorter conversations are not written to disk |
+| `MG_PARK_START` | 0 | with `MG_PARK_DIR`: a first message (the instructions) of this many tokens or more goes to disk as soon as it is read, so the first conversation after a restart goes on from its end (0: off). `MG_PARK_DISK_MIN` does not apply to it: set above the context, that one keeps whole conversations off the disk |
 | `MG_CHUNK` / `--chunk` | 1024 | tokens read in one chunk |
 | `MG_AHG` | 4 | writing's attention: the card's 16 query heads in 4 groups of blocks (2, 1: fewer). Each query's operations stay the same, so the same bits; +3.4 % short, +2.6 % at 3.6k |
 | `MG_POOL`, `MG_EMB_RAM` | 1, 1 | card 1 on one thread for the whole run instead of a new thread a token (+0.6 %); the token table copied out of the model file's mapping at load (no page faults between tokens) |
